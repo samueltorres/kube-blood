@@ -76,16 +76,24 @@ pub fn Client.build_request(
     content_type: Option<str>,
 ) -> http.ClientRequest fails { Error } {
     if c.config.read_only && is_mutating_method(method) {
-        fail Error.ReadOnly {
-            method: http.method_name(method),
-            path: path.clone(),
+        let is_sar = method == http.Method.Post && path == "/apis/authorization.k8s.io/v1/selfsubjectaccessreviews"
+        if !is_sar {
+            fail Error.ReadOnly {
+                method: http.method_name(method),
+                path: path.clone(),
+            }
         }
     }
 
+    let base_url = c.config.cluster_url.clone()
+    while base_url.ends_with("/") {
+        let trimmed: view str = base_url[0..base_url.len() - 1]
+        base_url = trimmed.to_owned()
+    }
     let url = if query.is_empty() {
-        "${c.config.cluster_url}$path"
+        "$base_url$path"
     } else {
-        "${c.config.cluster_url}$path?$query"
+        "$base_url$path?$query"
     }
 
     let req = http.ClientRequest.new(method, url)
@@ -95,7 +103,8 @@ pub fn Client.build_request(
         total_ms: c.config.timeout_ms,
         idle_ms: c.config.timeout_ms,
     })
-    req = set_header(move req, "Accept", "application/json")?
+    let accept = if path.ends_with("/log") { "text/plain" } else { "application/json" }
+    req = set_header(move req, "Accept", accept)?
     if !c.config.user_agent.is_empty() {
         req = set_header(move req, "User-Agent", c.config.user_agent)?
     }
@@ -110,6 +119,9 @@ pub fn Client.build_request(
             }
         }
         AuthInfo.Basic { username, password } => {
+            if username.contains(":") {
+                fail Error.InvalidRequest { detail: "basic auth username must not contain ':'" }
+            }
             let raw = std.bytes.of_str("$username:$password")
             let encoded = std.enc.base64_str(raw.view_of(), std.enc.Base64.Standard)
             req = set_header(move req, "Authorization", "Basic $encoded")?

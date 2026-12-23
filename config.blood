@@ -37,7 +37,7 @@ pub struct Config {
     pub default_namespace: str = "default",
     pub auth: AuthInfo = AuthInfo.None,
     pub tls: TlsConfig = TlsConfig {},
-    pub user_agent: str = "kube-blood/0.1.0",
+    pub user_agent: str = "kube-blood/0.1.3",
     pub timeout_ms: u64 = 30000,
     pub connect_timeout_ms: u64 = 10000,
     pub watch_idle_timeout_ms: u64 = 0,
@@ -129,24 +129,18 @@ priv fn trim_trailing_slash(url: str) -> str {
 }
 
 priv fn decode_b64_pem(b64: str, field_name: str) -> Vec<u8> fails { Error } {
-    let cleaned = strip_ascii_ws(b64)
-    let raw = std.bytes.of_str(cleaned)
+    let cleaned = std.bytes.Bytes.with_capacity(b64.len())
+    for i in 0u64..b64.len() {
+        let b = b64.byte(i)
+        if b != 0x20 && b != 0x09 && b != 0x0A && b != 0x0D {
+            cleaned.push_byte(b)
+        }
+    }
     try {
-        std.enc.base64_decode_vec(raw.view_of(), std.enc.Base64.Standard)?
+        std.enc.base64_decode_vec(cleaned.view_of(), std.enc.Base64.Standard)?
     } catch {
         std.Malformed { .. } => fail Error.Config { detail: "invalid base64 in $field_name" }
     }
-}
-
-priv fn strip_ascii_ws(s: str) -> str {
-    let out = std.bytes.Bytes.with_capacity(s.len())
-    for i in 0u64..s.len() {
-        let b = s.byte(i)
-        if b != 0x20 && b != 0x09 && b != 0x0A && b != 0x0D {
-            out.push_byte(b)
-        }
-    }
-    out.to_str() ?? ""
 }
 
 priv fn resolve_relative_path(base_dir: str, p: str) -> str {
@@ -481,11 +475,16 @@ pub fn Config.incluster() -> Config needs { std.sys.Env, std.sys.Fs } fails { Er
 }
 
 /// Infers cluster configuration: tries in-cluster ServiceAccount first if
-/// `KUBERNETES_SERVICE_HOST` is present, otherwise merges `$KUBECONFIG` or loads `~/.kube/config`.
+/// `KUBERNETES_SERVICE_HOST` and `KUBERNETES_SERVICE_PORT` are present, otherwise merges
+/// `$KUBECONFIG` or loads `~/.kube/config`.
 pub fn Config.infer() -> Config needs { std.sys.Env, std.sys.Fs } fails { Error } {
     if std.sys.Env.var("KUBERNETES_SERVICE_HOST") is .Some(h) {
         if !h.is_empty() {
-            return Config.incluster()?
+            if std.sys.Env.var("KUBERNETES_SERVICE_PORT") is .Some(p) {
+                if !p.is_empty() {
+                    return Config.incluster()?
+                }
+            }
         }
     }
     let kc = Kubeconfig.load()?

@@ -249,14 +249,16 @@ pub fn Discovery.run(
         if !pref.is_empty() {
             let path = "/apis/${g.name}/$pref"
             let res_req = client.build_request(http.Method.Get, path, "", .None, .None)?
-            let res_list = client.request_json<ApiResourceListWire>(res_req)?
-            let resources = parse_resource_list(g.name, pref, res_list)
-            groups.push(DiscoveredGroup {
-                name: g.name.clone(),
-                preferred_version: pref,
-                versions,
-                resources,
-            })
+            let list_res = try client.request_json<ApiResourceListWire>(res_req)
+            if list_res is .Ok(res_list) {
+                let resources = parse_resource_list(g.name, pref, res_list)
+                groups.push(DiscoveredGroup {
+                    name: g.name.clone(),
+                    preferred_version: pref,
+                    versions,
+                    resources,
+                })
+            }
         }
     }
 

@@ -1,10 +1,20 @@
-# kube-blood
+<p align="center">
+  <img src="assets/logo.svg" alt="kube-blood logo" width="160" height="160">
+</p>
 
-A typed, effect-safe Kubernetes client and informer runtime for [Blood](https://github.com/anomalyco/blood), modeled after [`kube-rs`](https://kube.rs).
+<h1 align="center">kube-blood</h1>
 
-[![CI](https://github.com/samueltorres/kube-blood/actions/workflows/ci.yml/badge.svg)](https://github.com/samueltorres/kube-blood/actions/workflows/ci.yml)
+<p align="center">
+  A typed, effect-safe Kubernetes client and informer runtime for <a href="https://github.com/anomalyco/blood">Blood</a>, modeled after <a href="https://kube.rs"><code>kube-rs</code></a>.
+</p>
 
-> **Status:** `v0.1.2` targeting Blood `v0.0.19`. Because Blood is pre-alpha, APIs and underlying `http`/`tls` dependencies are not yet recommended for production security-critical workloads.
+<p align="center">
+  <a href="https://github.com/samueltorres/kube-blood/actions/workflows/ci.yml">
+    <img src="https://github.com/samueltorres/kube-blood/actions/workflows/ci.yml/badge.svg" alt="CI">
+  </a>
+</p>
+
+> **Status:** `v0.1.3` targeting Blood `v0.0.19`. Because Blood is pre-alpha, APIs and underlying `http`/`tls` dependencies are not yet recommended for production security-critical workloads.
 
 ---
 
@@ -24,7 +34,7 @@ A typed, effect-safe Kubernetes client and informer runtime for [Blood](https://
 Add `kube-blood` to your Blood package (Blood pins it in `package.lock` by git tag, commit, and BLAKE3 hash):
 
 ```sh
-blood pkg add github:samueltorres/kube-blood@v0.1.2
+blood pkg add github:samueltorres/kube-blood@v0.1.3
 ```
 
 Required Blood version: **`v0.0.19`** (see [package.lock](package.lock)).
@@ -141,7 +151,7 @@ python3 tools/openapi_gen.py swagger.json \
 
 ```sh
 blood check    # type, ownership, and effect checks
-blood test     # 34 unit and in-process mock-server tests
+blood test     # 37 unit and in-process mock-server tests
 blood lint     # advisory lints
 ```
 

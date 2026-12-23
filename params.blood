@@ -62,6 +62,7 @@ pub struct ListParams {
     pub limit: Option<u32> = .None,
     pub continue_token: Option<str> = .None,
     pub resource_version: Option<str> = .None,
+    pub resource_version_match: Option<str> = .None,
 }
 
 pub fn ListParams.default() -> ListParams {
@@ -103,6 +104,9 @@ pub fn ListParams.to_query(p: ListParams) -> str {
     }
     if p.resource_version is .Some(rv) {
         append_query_param(mut q, "resourceVersion", rv)
+    }
+    if p.resource_version_match is .Some(rvm) {
+        append_query_param(mut q, "resourceVersionMatch", rvm)
     }
     q
 }
@@ -303,6 +307,7 @@ pub struct WatchParams {
     pub field_selector: Option<str> = .None,
     pub timeout_seconds: Option<u32> = .None,
     pub resource_version: Option<str> = .None,
+    pub resource_version_match: Option<str> = .None,
     pub allow_watch_bookmarks: bool = true,
     pub send_initial_events: bool = false,
 }
@@ -333,6 +338,9 @@ pub fn WatchParams.to_query(p: WatchParams) -> str {
     }
     if p.resource_version is .Some(rv) {
         append_query_param(mut q, "resourceVersion", rv)
+    }
+    if p.resource_version_match is .Some(rvm) {
+        append_query_param(mut q, "resourceVersionMatch", rvm)
     }
     if p.allow_watch_bookmarks {
         append_query_param(mut q, "allowWatchBookmarks", "true")

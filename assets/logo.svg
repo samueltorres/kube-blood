@@ -1,0 +1,75 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-label="kube-blood mascot logo">
+  <defs>
+    <linearGradient id="dropGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FF4D6D"/>
+      <stop offset="55%" stop-color="#E11D48"/>
+      <stop offset="100%" stop-color="#9F1239"/>
+    </linearGradient>
+    <linearGradient id="helmGrad" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#4F8DF7"/>
+      <stop offset="100%" stop-color="#2554C7"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Royal blue 7-spoke Kubernetes-inspired helm -->
+  <g transform="translate(128,136)" stroke="url(#helmGrad)" stroke-linecap="round" stroke-linejoin="round" fill="none">
+    <!-- Outer wheel ring -->
+    <circle r="74" stroke-width="14"/>
+    <!-- 7 spokes & rounded handles -->
+    <g transform="rotate(0)">
+      <line x1="0" y1="-22" x2="0" y2="-98" stroke-width="12"/>
+      <circle cx="0" cy="-102" r="7" fill="url(#helmGrad)" stroke="none"/>
+    </g>
+    <g transform="rotate(51.43)">
+      <line x1="0" y1="-22" x2="0" y2="-98" stroke-width="12"/>
+      <circle cx="0" cy="-102" r="7" fill="url(#helmGrad)" stroke="none"/>
+    </g>
+    <g transform="rotate(102.86)">
+      <line x1="0" y1="-22" x2="0" y2="-98" stroke-width="12"/>
+      <circle cx="0" cy="-102" r="7" fill="url(#helmGrad)" stroke="none"/>
+    </g>
+    <g transform="rotate(154.29)">
+      <line x1="0" y1="-22" x2="0" y2="-98" stroke-width="12"/>
+      <circle cx="0" cy="-102" r="7" fill="url(#helmGrad)" stroke="none"/>
+    </g>
+    <g transform="rotate(205.71)">
+      <line x1="0" y1="-22" x2="0" y2="-98" stroke-width="12"/>
+      <circle cx="0" cy="-102" r="7" fill="url(#helmGrad)" stroke="none"/>
+    </g>
+    <g transform="rotate(257.14)">
+      <line x1="0" y1="-22" x2="0" y2="-98" stroke-width="12"/>
+      <circle cx="0" cy="-102" r="7" fill="url(#helmGrad)" stroke="none"/>
+    </g>
+    <g transform="rotate(308.57)">
+      <line x1="0" y1="-22" x2="0" y2="-98" stroke-width="12"/>
+      <circle cx="0" cy="-102" r="7" fill="url(#helmGrad)" stroke="none"/>
+    </g>
+  </g>
+
+  <!-- Crisp white backing so the drop pops cleanly on light & dark themes -->
+  <path d="M128 52 C128 52 72 118 72 154 C72 186.5 97 210 128 210 C159 210 184 186.5 184 154 C184 118 128 52 128 52 Z"
+        fill="#FFFFFF"/>
+
+  <!-- Cute crimson blood drop body -->
+  <path d="M128 60 C128 60 79 121 79 154 C79 182 101 203 128 203 C155 203 177 182 177 154 C177 121 128 60 128 60 Z"
+        fill="url(#dropGrad)" stroke="#7F1D3A" stroke-width="4.5" stroke-linejoin="round"/>
+
+  <!-- Glossy highlight -->
+  <ellipse cx="106" cy="130" rx="8" ry="15" transform="rotate(24 106 130)" fill="#FFFFFF" opacity="0.45"/>
+  <circle cx="99" cy="150" r="3.8" fill="#FFFFFF" opacity="0.38"/>
+
+  <!-- Rosy cheeks -->
+  <ellipse cx="101" cy="164" rx="8.5" ry="5" fill="#FF99B0" opacity="0.72"/>
+  <ellipse cx="155" cy="164" rx="8.5" ry="5" fill="#FF99B0" opacity="0.72"/>
+
+  <!-- Sparkling kawaii eyes -->
+  <circle cx="109" cy="151" r="7.5" fill="#2A0A14"/>
+  <circle cx="147" cy="151" r="7.5" fill="#2A0A14"/>
+  <circle cx="106.5" cy="148.2" r="2.7" fill="#FFFFFF"/>
+  <circle cx="144.5" cy="148.2" r="2.7" fill="#FFFFFF"/>
+  <circle cx="111.5" cy="153.5" r="1.2" fill="#FFFFFF" opacity="0.8"/>
+  <circle cx="149.5" cy="153.5" r="1.2" fill="#FFFFFF" opacity="0.8"/>
+
+  <!-- Happy smile -->
+  <path d="M119 162 Q128 171 137 162" fill="none" stroke="#2A0A14" stroke-width="4" stroke-linecap="round"/>
+</svg>

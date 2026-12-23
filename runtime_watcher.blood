@@ -163,7 +163,9 @@ priv fn handle_transient_error(
     }
     let delay = config.backoff.delay_ms(consecutive_errors)
     if delay > 0 {
-        std.sys.Clock.sleep(std.time.millis(delay.to_i64()))
+        let max_i64 = std.i64.MAX.to_u64()
+        let clamped = if delay > max_i64 { max_i64 } else { delay }
+        std.sys.Clock.sleep(std.time.millis(clamped.to_i64()))
     }
 }
 
@@ -230,7 +232,15 @@ pub fn Watcher.next<K: kube.HasObjectMeta + std.Json + std.Storable>(
                         }
                     }
                     .Err(err) => {
-                        handle_transient_error(w.config, mut w.consecutive_errors, err)?
+                        if err.is_gone() {
+                            w.continue_token = .None
+                            w.resource_version = .None
+                            w.consecutive_errors = 0
+                            w.relists += 1
+                            w.phase = WatcherPhase.NeedInit
+                        } else {
+                            handle_transient_error(w.config, mut w.consecutive_errors, err)?
+                        }
                     }
                 }
             }
@@ -252,11 +262,11 @@ pub fn Watcher.next<K: kube.HasObjectMeta + std.Json + std.Storable>(
                     match open_res {
                         .Ok(s) => {
                             put_stream(mut w.stream, move s)
-                            w.consecutive_errors = 0
                         }
                         .Err(err) => {
                             if err.is_gone() {
                                 w.resource_version = .None
+                                w.consecutive_errors = 0
                                 w.relists += 1
                                 w.phase = WatcherPhase.NeedInit
                             } else {
@@ -305,6 +315,7 @@ pub fn Watcher.next<K: kube.HasObjectMeta + std.Json + std.Storable>(
                                         let api_err = kube.Error.Api { status }
                                         if api_err.is_gone() {
                                             w.resource_version = .None
+                                            w.consecutive_errors = 0
                                             w.relists += 1
                                             w.phase = WatcherPhase.NeedInit
                                         } else {
@@ -325,6 +336,7 @@ pub fn Watcher.next<K: kube.HasObjectMeta + std.Json + std.Storable>(
                                 close_stream_quiet(move stream)
                                 if err.is_gone() {
                                     w.resource_version = .None
+                                    w.consecutive_errors = 0
                                     w.relists += 1
                                     w.phase = WatcherPhase.NeedInit
                                 } else {

@@ -4,7 +4,7 @@ namespace kube
 // Scale Subresource (autoscaling/v1)
 // ============================================================================
 
-@derive(std.Json, std.Eq, std.Show)
+@derive(std.Json, std.Eq, std.Show, Copy)
 @std.Json(rename_all: "camelCase")
 pub struct ScaleSpec {
     @std.Json(omit_empty: true)

@@ -128,9 +128,9 @@ pub struct ContainerStatus {
 pub struct PodStatus {
     @std.Json(omit_empty: true)
     pub phase: Option<str> = .None,
-    @std.Json(omit_empty: true)
+    @std.Json(rename: "podIP", omit_empty: true)
     pub pod_ip: Option<str> = .None,
-    @std.Json(omit_empty: true)
+    @std.Json(rename: "hostIP", omit_empty: true)
     pub host_ip: Option<str> = .None,
     @std.Json(omit_empty: true)
     pub conditions: Vec<PodCondition> = [],
@@ -263,7 +263,7 @@ pub struct ServicePort {
 pub struct ServiceSpec {
     @std.Json(rename: "type", omit_empty: true)
     pub r#type: Option<str> = .None,
-    @std.Json(omit_empty: true)
+    @std.Json(rename: "clusterIP", omit_empty: true)
     pub cluster_ip: Option<str> = .None,
     @std.Json(omit_empty: true)
     pub selector: Map<str, str> = Map.new(),
@@ -379,9 +379,9 @@ impl kube.HasObjectMeta for Event {
 @derive(std.Json, std.Eq, std.Show)
 @std.Json(rename_all: "camelCase")
 pub struct NodeSpec {
-    @std.Json(omit_empty: true)
+    @std.Json(rename: "podCIDR", omit_empty: true)
     pub pod_cidr: Option<str> = .None,
-    @std.Json(omit_empty: true)
+    @std.Json(rename: "providerID", omit_empty: true)
     pub provider_id: Option<str> = .None,
     @std.Json(omit_empty: true)
     pub unschedulable: Option<bool> = .None,

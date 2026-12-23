@@ -440,7 +440,7 @@ pub fn Api.logs<K>(
     let path = "${api.resource.item_url_path(api.r#namespace, name)}/log"
     let req = api.client.build_request(http.Method.Get, path, params.to_query(), .None, .None)?
     let resp = api.client.execute(req)?
-    std.text.from_utf8_slice(resp.body.view_of()) ?? ""
+    decode_utf8_lossy(resp.body.view_of())
 }
 
 /// Opens a streaming line-by-line `LogStream` from `/log` (supports `follow: true`).

@@ -42,7 +42,7 @@ priv fn make_key(ns: Option<str>, name: str) -> str {
 }
 
 /// High-level informer event emitted by `Watcher<K>`, mirroring `kube_runtime::watcher::Event`.
-@derive(std.Eq, std.Show)
+@derive(std.Eq, std.Show, Copy)
 pub enum WatcherEvent<K> {
     /// A full relist is starting; readers should continue seeing the previous snapshot until `InitDone`.
     Init,
@@ -93,6 +93,9 @@ pub fn Cache.apply_event<K: kube.HasObjectMeta + std.Storable>(
             c.staging.insert(move k, move object)
         }
         WatcherEvent.InitDone => {
+            if !c.in_init {
+                return
+            }
             let fresh = std.mem.replace(mut c.staging, Map.new())
             c.items = fresh
             c.in_init = false
@@ -257,6 +260,9 @@ pub fn Writer.apply_event<K: kube.HasObjectMeta + std.Json>(
         }
         WatcherEvent.InitDone => {
             w.inner.with_mutex { mut st =>
+                if !st.in_init {
+                    return
+                }
                 let fresh = std.mem.replace(mut st.staging, Map.new())
                 st.items = fresh
                 st.in_init = false

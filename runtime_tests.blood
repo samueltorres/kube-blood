@@ -465,3 +465,61 @@ test "Watcher retries transient 503 errors with backoff and respects max_consecu
         assert st.recorded.len() == 3
     }
 }
+
+test "Cache ignores spurious InitDone and Watcher fails at max_consecutive_errors" {
+    let pod = kube.core.v1.Pod { metadata: kube.ObjectMeta.namespaced("web-0", "default") }
+    let cache = Cache.new<kube.core.v1.Pod>()
+    cache.apply_event(WatcherEvent.Init)
+    cache.apply_event(WatcherEvent.InitApply { object: pod })
+    cache.apply_event(WatcherEvent.InitDone)
+    assert cache.len() == 1
+    let gen_after_init = cache.generation()
+    // Out-of-order InitDone must not wipe cached objects.
+    cache.apply_event(WatcherEvent.InitDone)
+    assert cache.len() == 1
+    assert cache.generation() == gen_after_init
+
+    let err_503 = "{\"kind\":\"Status\",\"status\":\"Failure\",\"reason\":\"ServiceUnavailable\",\"code\":503}"
+    let state = make_runtime_mock([
+        RuntimeMockResp { status: 503, chunks: [err_503.clone()] },
+        RuntimeMockResp { status: 503, chunks: [err_503.clone()] },
+    ])
+    defer { std.sync.Shared.release_mutex(move state) }
+
+    let client = kube.Client.new(kube.Config.new("https://k8s.local"))
+    let pods = kube.Api.namespaced<kube.core.v1.Pod>(client, "default")
+    let w = Watcher.new(
+        pods,
+        WatcherConfig {
+            backoff: BackoffConfig { initial_ms: 10, max_ms: 50, factor: 2 },
+            max_consecutive_errors: .Some(2),
+        },
+    )
+    provide { std.sys.Clock.Fixed } {
+        provide { RuntimeMockServer(state) } {
+            defer { Watcher.close(move w) }
+            let ev1 = w.next()?
+            assert ev1 is WatcherEvent.Init
+            let res = try w.next()
+            assert res.is_err()
+        }
+    }
+}
+
+test "Client.can_i succeeds under read_only Config" {
+    let sar_json = "{\"apiVersion\":\"authorization.k8s.io/v1\",\"kind\":\"SelfSubjectAccessReview\",\"status\":{\"allowed\":true}}"
+    let state = make_runtime_mock([
+        RuntimeMockResp { status: 201, chunks: [sar_json] },
+    ])
+    defer { std.sync.Shared.release_mutex(move state) }
+
+    let client = kube.Client.new(kube.Config.new("https://k8s.local").with_read_only(true))
+    provide { RuntimeMockServer(state) } {
+        let allowed = client.can_i(kube.ResourceAttributes {
+            verb: .Some("get"),
+            resource: .Some("pods"),
+            r#namespace: .Some("default"),
+        })?
+        assert allowed
+    }
+}

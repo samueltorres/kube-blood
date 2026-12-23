@@ -105,7 +105,7 @@ pub struct ReplicaSetSpec {
     pub template: Option<PodTemplateSpec> = .None,
 }
 
-@derive(std.Json, std.Eq, std.Show)
+@derive(std.Json, std.Eq, std.Show, Copy)
 @std.Json(rename_all: "camelCase")
 pub struct ReplicaSetStatus {
     pub replicas: i32 = 0,
@@ -159,7 +159,7 @@ pub struct StatefulSetSpec {
     pub template: PodTemplateSpec = PodTemplateSpec {},
 }
 
-@derive(std.Json, std.Eq, std.Show)
+@derive(std.Json, std.Eq, std.Show, Copy)
 @std.Json(rename_all: "camelCase")
 pub struct StatefulSetStatus {
     pub replicas: i32 = 0,
@@ -212,7 +212,7 @@ pub struct DaemonSetSpec {
     pub template: PodTemplateSpec = PodTemplateSpec {},
 }
 
-@derive(std.Json, std.Eq, std.Show)
+@derive(std.Json, std.Eq, std.Show, Copy)
 @std.Json(rename_all: "camelCase")
 pub struct DaemonSetStatus {
     pub current_number_scheduled: i32 = 0,

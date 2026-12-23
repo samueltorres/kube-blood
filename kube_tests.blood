@@ -87,8 +87,6 @@ test "DeleteParams builds DeleteOptions JSON only when needed" {
 // ============================================================================
 
 test "Config.from_kubeconfig_yaml parses context, bearer, CA, and client certs" {
-    // base64("FAKE-CA-PEM")   = RkFLRS1DQS1QRU0=
-    // base64("FAKE-CERT-PEM") = RkFLRS1DRVJULT1QRU0= -> let's use exact:
     // base64("CA")   = Q0E=
     // base64("CERT") = Q0VSVA==
     // base64("KEY")  = S0VZ
@@ -293,4 +291,51 @@ test "DynamicObject preserves arbitrary CRD fields across JSON round-trip" {
         return
     }
     assert status_val.get_view("ready").is_some()
+}
+
+test "Acronym JSON wire keys, AlreadyExists vs 409 Conflict, and path encoding" {
+    let pod_json = "{\"apiVersion\":\"v1\",\"kind\":\"Pod\",\"metadata\":{\"name\":\"web-0\"},\"status\":{\"podIP\":\"10.0.0.1\",\"hostIP\":\"192.168.1.1\"}}"
+    let pod = std.json.decode<kube.core.v1.Pod>(pod_json)?
+    let .Some(ps) = pod.status else {
+        assert false
+        return
+    }
+    assert ps.pod_ip == .Some("10.0.0.1")
+    assert ps.host_ip == .Some("192.168.1.1")
+    let pod_enc = std.json.encode(pod)
+    assert pod_enc.contains("\"podIP\":\"10.0.0.1\"")
+    assert pod_enc.contains("\"hostIP\":\"192.168.1.1\"")
+
+    let svc_json = "{\"apiVersion\":\"v1\",\"kind\":\"Service\",\"metadata\":{\"name\":\"svc\"},\"spec\":{\"clusterIP\":\"10.96.0.1\",\"ports\":[{\"port\":80}]}}"
+    let svc = std.json.decode<kube.core.v1.Service>(svc_json)?
+    let .Some(ss) = svc.spec else {
+        assert false
+        return
+    }
+    assert ss.cluster_ip == .Some("10.96.0.1")
+    assert std.json.encode(svc).contains("\"clusterIP\":\"10.96.0.1\"")
+
+    let node_json = "{\"apiVersion\":\"v1\",\"kind\":\"Node\",\"metadata\":{\"name\":\"n1\"},\"spec\":{\"podCIDR\":\"10.244.0.0/24\",\"providerID\":\"aws:///us-east-1a/i-123\"}}"
+    let node = std.json.decode<kube.core.v1.Node>(node_json)?
+    let .Some(ns) = node.spec else {
+        assert false
+        return
+    }
+    assert ns.pod_cidr == .Some("10.244.0.0/24")
+    assert ns.provider_id == .Some("aws:///us-east-1a/i-123")
+    let node_enc = std.json.encode(node)
+    assert node_enc.contains("\"podCIDR\":\"10.244.0.0/24\"")
+    assert node_enc.contains("\"providerID\":\"aws:///us-east-1a/i-123\"")
+
+    let generic_409 = Error.Api { status: Status { code: .Some(409) } }
+    assert generic_409.is_conflict()
+    assert !generic_409.is_already_exists()
+
+    let already_exists = Error.Api {
+        status: Status { code: .Some(409), reason: .Some("AlreadyExists") },
+    }
+    assert already_exists.is_already_exists()
+
+    let ar = kube.core.v1.Pod.api_resource()
+    assert ar.item_url_path(.Some("team/a"), "pod?x=1") == "/api/v1/namespaces/team%2Fa/pods/pod%3Fx%3D1"
 }

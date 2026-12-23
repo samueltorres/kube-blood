@@ -75,6 +75,10 @@ pub fn ws_url_for(cluster_url: str, path: str, query: str) -> str {
     } else {
         cluster_url.clone()
     }
+    while base.ends_with("/") {
+        let trimmed: view str = base[0..base.len() - 1]
+        base = trimmed.to_owned()
+    }
     if query.is_empty() {
         "$base$path"
     } else {
@@ -180,6 +184,15 @@ priv fn build_ws_auth_headers(c: Client) -> Vec<(str, str)> {
         }
         for i in 0u64..imp.groups.len() {
             headers.push(("Impersonate-Group", imp.groups[i].clone()))
+        }
+        let extra_keys = imp.extra.keys_view()
+        for i in 0u64..extra_keys.len {
+            let k = extra_keys[i]
+            if imp.extra.get_view(k) is .Some(vals) {
+                for j in 0u64..vals.len() {
+                    headers.push(("Impersonate-Extra-$k", vals[j].clone()))
+                }
+            }
         }
     }
     headers
@@ -362,8 +375,17 @@ pub fn Api.portforward<K>(
     std.sys.TlsRoots,
     http.HostLookup,
 } fails { Error } {
+    if api.client.is_read_only() {
+        fail Error.ReadOnly {
+            method: "GET(WS)",
+            path: "${api.resource.item_url_path(api.r#namespace, name)}/portforward",
+        }
+    }
     if name.is_empty() || params.ports.is_empty() {
         fail Error.InvalidRequest { detail: "pod name and at least one port are required" }
+    }
+    if params.ports.len() > 128 {
+        fail Error.InvalidRequest { detail: "portforward supports at most 128 ports" }
     }
     let path = "${api.resource.item_url_path(api.r#namespace, name)}/portforward"
     let url = ws_url_for(api.client.config().cluster_url, path, params.to_query())
@@ -378,6 +400,9 @@ pub fn PortForwardSession.send_data(
     data: [u8],
     deadline: u64,
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    if port_index > 127 {
+        fail Error.InvalidRequest { detail: "port_index must be <= 127" }
+    }
     let ch = port_index * 2
     let frame = encode_channel_frame(ch, data)
     let res = try s.conn.send_binary(frame.view_of(), deadline)

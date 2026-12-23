@@ -38,7 +38,7 @@ pub fn DynamicObject.with_field(
     raw_json: str,
 ) -> DynamicObject {
     let data = obj.data
-    data.insert(move key.clone(), move raw_json.clone())
+    data.insert(key.clone(), raw_json.clone())
     DynamicObject { data, ..obj }
 }
 
@@ -116,7 +116,16 @@ impl std.Json for DynamicObject {
                 metadata = field.value.decode<ObjectMeta>()?
             } else {
                 let val_bytes = field.value.raw()?
-                let val_raw = std.text.from_utf8_slice(val_bytes) ?? "null"
+                let utf8_res = try std.text.from_utf8_slice(val_bytes)
+                let val_raw = match utf8_res {
+                    .Ok(s) => s,
+                    .Err(_) => fail std.json.Bad {
+                        at,
+                        field: .Some(key),
+                        expected: "valid UTF-8 JSON value",
+                        found: std.json.Token.Other,
+                    },
+                }
                 data.insert(move key, move val_raw)
             }
         }

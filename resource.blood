@@ -62,7 +62,8 @@ pub fn ApiResource.url_path(ar: ApiResource, ns: Option<str>) -> str {
     }
     if ns is .Some(n) {
         if !n.is_empty() {
-            return "$prefix/namespaces/$n/${ar.plural}"
+            let enc_ns = url_encode(n)
+            return "$prefix/namespaces/$enc_ns/${ar.plural}"
         }
     }
     "$prefix/${ar.plural}"
@@ -71,7 +72,8 @@ pub fn ApiResource.url_path(ar: ApiResource, ns: Option<str>) -> str {
 /// Returns the API URL path for a single named resource.
 pub fn ApiResource.item_url_path(ar: ApiResource, ns: Option<str>, name: str) -> str {
     let base = ar.url_path(ns)
-    "$base/$name"
+    let enc_name = url_encode(name)
+    "$base/$enc_name"
 }
 
 /// Trait implemented by any Kubernetes object (typed or `DynamicObject`) that carries `ObjectMeta`.
