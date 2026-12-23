@@ -1,0 +1,254 @@
+namespace kube
+
+// ============================================================================
+// Mock Process Layer for Exec Credential Plugin Tests
+// ============================================================================
+
+priv layer MockExecProcess(move stdout_json: str, exit_code: u8): std.sys.Process {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        let _ = cmd
+        std.sys.Output {
+            status: std.sys.Exit.Code { code: exit_code },
+            stdout: stdout_json.clone(),
+            stderr: if exit_code == 0 { "" } else { "auth failed" },
+        }
+    }
+
+    fn self_path() -> str fails { std.sys.IoError } {
+        "/bin/test"
+    }
+
+    fn pid() -> u32 {
+        1
+    }
+
+    fn kill(pid: u64, sig: i32) fails { std.os.Errno } {
+        let _ = pid
+        let _ = sig
+    }
+
+    fn ignore_sigpipe() {}
+
+    fn exit(code: u8) {
+        let _ = code
+    }
+}
+
+// ============================================================================
+// Phase 2 Tests: Discovery, ServerVersion, Multi-File Kubeconfig, Exec Auth
+// ============================================================================
+
+test "Client.apiserver_version decodes /version response" {
+    let ver_json = "{\"major\":\"1\",\"minor\":\"31\",\"gitVersion\":\"v1.31.2\",\"platform\":\"linux/arm64\"}"
+    let state = make_mock_state([
+        MockResponse { status: 200, chunks: [ver_json] },
+    ])
+    defer { std.sync.Shared.release_mutex(move state) }
+
+    let client = Client.new(Config.new("https://k8s.local"))
+    provide { MockKubeServer(state) } {
+        let v = client.apiserver_version()?
+        assert v.major == "1"
+        assert v.minor == "31"
+        assert v.git_version == "v1.31.2"
+        assert v.platform == "linux/arm64"
+    }
+
+    state.with_mutex { st =>
+        assert st.recorded[0].url == "https://k8s.local/version"
+    }
+}
+
+test "Discovery.run discovers core, apps, and CRDs, groups subresources, and resolves shortNames" {
+    let core_api = "{\"versions\":[\"v1\"]}"
+    let core_v1 = "{\"groupVersion\":\"v1\",\"resources\":[{\"name\":\"pods\",\"singularName\":\"pod\",\"namespaced\":true,\"kind\":\"Pod\",\"verbs\":[\"get\",\"list\",\"watch\",\"create\",\"delete\"],\"shortNames\":[\"po\"],\"categories\":[\"all\"]},{\"name\":\"pods/status\",\"namespaced\":true,\"kind\":\"Pod\",\"verbs\":[\"get\",\"patch\"]},{\"name\":\"pods/log\",\"namespaced\":true,\"kind\":\"Pod\",\"verbs\":[\"get\"]},{\"name\":\"namespaces\",\"singularName\":\"namespace\",\"namespaced\":false,\"kind\":\"Namespace\",\"verbs\":[\"get\",\"list\",\"watch\"],\"shortNames\":[\"ns\"]}]}"
+    let apis = "{\"groups\":[{\"name\":\"apps\",\"versions\":[{\"groupVersion\":\"apps/v1\",\"version\":\"v1\"}],\"preferredVersion\":{\"groupVersion\":\"apps/v1\",\"version\":\"v1\"}},{\"name\":\"example.com\",\"versions\":[{\"groupVersion\":\"example.com/v1alpha1\",\"version\":\"v1alpha1\"}],\"preferredVersion\":{\"groupVersion\":\"example.com/v1alpha1\",\"version\":\"v1alpha1\"}}]}"
+    let apps_v1 = "{\"groupVersion\":\"apps/v1\",\"resources\":[{\"name\":\"deployments\",\"singularName\":\"deployment\",\"namespaced\":true,\"kind\":\"Deployment\",\"verbs\":[\"get\",\"list\",\"watch\",\"patch\"],\"shortNames\":[\"deploy\"],\"categories\":[\"all\"]},{\"name\":\"deployments/scale\",\"namespaced\":true,\"kind\":\"Scale\",\"verbs\":[\"get\",\"patch\"]}]}"
+    let crd_v1a1 = "{\"groupVersion\":\"example.com/v1alpha1\",\"resources\":[{\"name\":\"widgets\",\"singularName\":\"widget\",\"namespaced\":true,\"kind\":\"Widget\",\"verbs\":[\"get\",\"list\",\"watch\"],\"shortNames\":[\"wgt\"]}]}"
+
+    let state = make_mock_state([
+        MockResponse { status: 200, chunks: [core_api] },
+        MockResponse { status: 200, chunks: [core_v1] },
+        MockResponse { status: 200, chunks: [apis] },
+        MockResponse { status: 200, chunks: [apps_v1] },
+        MockResponse { status: 200, chunks: [crd_v1a1] },
+    ])
+    defer { std.sync.Shared.release_mutex(move state) }
+
+    let client = Client.new(Config.new("https://k8s.local"))
+    provide { MockKubeServer(state) } {
+        let disc = Discovery.run(client)?
+        assert disc.groups.len() == 3
+        // Subresources are grouped onto parents, not listed as top-level resources!
+        assert disc.resources().len() == 4
+
+        let .Some(pod_res) = disc.resolve("po") else {
+            assert false
+            return
+        }
+        assert pod_res.api_resource.kind == "Pod"
+        assert pod_res.api_resource.scope == Scope.Namespaced
+        assert pod_res.supports_verb("watch")
+        assert pod_res.has_subresource("status")
+        assert pod_res.has_subresource("log")
+
+        let .Some(dep_res) = disc.resolve("DEPLOY") else {
+            assert false
+            return
+        }
+        assert dep_res.api_resource.api_version == "apps/v1"
+        assert dep_res.has_subresource("scale")
+
+        let .Some(wgt_res) = disc.resolve("wgt") else {
+            assert false
+            return
+        }
+        assert wgt_res.api_resource.api_version == "example.com/v1alpha1"
+        assert wgt_res.api_resource.plural == "widgets"
+
+        let .Some(by_gvk) = disc.resolve_gvk("example.com", "v1alpha1", "Widget") else {
+            assert false
+            return
+        }
+        assert by_gvk.api_resource.kind == "Widget"
+    }
+}
+
+test "Kubeconfig.load merges multiple $KUBECONFIG files with first-wins precedence and impersonation" {
+    let kc1 = """
+apiVersion: v1
+kind: Config
+current-context: ctx-dev
+clusters:
+  - name: shared
+    cluster:
+      server: https://dev.example.com:6443
+contexts:
+  - name: ctx-dev
+    context:
+      cluster: shared
+      user: dev-u
+      namespace: dev
+users:
+  - name: dev-u
+    user:
+      token: dev-tok
+      as: impersonated-alice
+      as-uid: uid-99
+      as-groups:
+        - system:masters
+        - devs
+"""
+    let kc2 = """
+apiVersion: v1
+kind: Config
+current-context: ctx-prod
+clusters:
+  - name: shared
+    cluster:
+      server: https://should-be-ignored.example.com
+  - name: prod
+    cluster:
+      server: https://prod.example.com:6443
+contexts:
+  - name: ctx-prod
+    context:
+      cluster: prod
+      user: prod-u
+      namespace: prod-ns
+users:
+  - name: prod-u
+    user:
+      token: prod-tok
+"""
+
+    provide { std.sys.MemFs() } {
+        std.sys.Fs.make_dir_all("/kube")?
+        std.sys.write_text("/kube/a.yaml", kc1)?
+        std.sys.write_text("/kube/b.yaml", kc2)?
+
+        let env = std.sys.EnvMap.from([
+            ("KUBECONFIG", "/kube/a.yaml:/kube/missing.yaml:/kube/b.yaml"),
+        ])?
+        provide { std.sys.Env.Fixed(move env) } {
+            let merged = Kubeconfig.load()?
+            assert merged.current_context == .Some("ctx-dev")
+            assert merged.context_names().len() == 2
+
+            // Default context comes from kc1, including impersonation
+            let dev_cfg = merged.to_config()?
+            assert dev_cfg.cluster_url == "https://dev.example.com:6443"
+            assert dev_cfg.default_namespace == "dev"
+            assert dev_cfg.auth == AuthInfo.Bearer { token: "dev-tok" }
+            let .Some(imp) = dev_cfg.impersonation else {
+                assert false
+                return
+            }
+            assert imp.user == .Some("impersonated-alice")
+            assert imp.uid == .Some("uid-99")
+            assert imp.groups.len() == 2
+
+            // Switching to ctx-prod from kc2 works live
+            let prod_cfg = merged.to_config(KubeconfigOptions { context: .Some("ctx-prod") })?
+            assert prod_cfg.cluster_url == "https://prod.example.com:6443"
+            assert prod_cfg.default_namespace == "prod-ns"
+            assert prod_cfg.auth == AuthInfo.Bearer { token: "prod-tok" }
+        }
+    }
+}
+
+test "Kubeconfig.to_config_with_exec runs exec credential plugin and extracts bearer token" {
+    let kc_yaml = """
+apiVersion: v1
+kind: Config
+current-context: eks
+clusters:
+  - name: eks-cluster
+    cluster:
+      server: https://eks.us-east-1.amazonaws.com
+contexts:
+  - name: eks
+    context:
+      cluster: eks-cluster
+      user: eks-user
+      namespace: workloads
+users:
+  - name: eks-user
+    user:
+      exec:
+        apiVersion: client.authentication.k8s.io/v1beta1
+        command: aws
+        args:
+          - eks
+          - get-token
+          - --cluster-name
+          - demo
+        env:
+          - name: AWS_PROFILE
+            value: prod
+        interactiveMode: Never
+"""
+    let exec_out = "{\"apiVersion\":\"client.authentication.k8s.io/v1beta1\",\"kind\":\"ExecCredential\",\"status\":{\"token\":\"k8s-aws-v1.abc123\",\"expirationTimestamp\":\"2027-01-01T00:00:00Z\"}}"
+
+    let kc = Kubeconfig.from_yaml(kc_yaml)?
+    assert kc.users.len() == 1
+    assert kc.users[0].exec.is_some()
+
+    provide { std.sys.MemFs() } {
+        provide { MockExecProcess(move exec_out, 0) } {
+            let cfg = kc.to_config_with_exec()?
+            assert cfg.cluster_url == "https://eks.us-east-1.amazonaws.com"
+            assert cfg.default_namespace == "workloads"
+            assert cfg.auth == AuthInfo.Bearer { token: "k8s-aws-v1.abc123" }
+        }
+
+        // Nonzero exit fails cleanly with Error.Config
+        provide { MockExecProcess("", 1) } {
+            let res = try kc.to_config_with_exec()
+            match res {
+                .Err(Error.Config { detail }) => assert detail.contains("auth failed"),
+                _ => assert false,
+            }
+        }
+    }
+}

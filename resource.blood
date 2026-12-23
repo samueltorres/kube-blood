@@ -1,0 +1,116 @@
+namespace kube
+
+/// Whether a Kubernetes resource is scoped to a namespace or the entire cluster.
+@derive(std.Eq, std.Show, Copy)
+pub enum Scope {
+    Namespaced,
+    Cluster,
+}
+
+/// Group-Version-Kind and plural URL information for a Kubernetes API resource.
+@derive(std.Eq, std.Show)
+pub struct ApiResource {
+    /// API group (empty string `""` for core v1 resources).
+    pub group: str,
+    /// API version (e.g. `"v1"`).
+    pub version: str,
+    /// Combined `apiVersion` (`"v1"` for core, `"apps/v1"` for grouped).
+    pub api_version: str,
+    /// Resource kind (e.g. `"Pod"`, `"Deployment"`).
+    pub kind: str,
+    /// Plural lowercase URL segment (e.g. `"pods"`, `"deployments"`).
+    pub plural: str,
+    /// Cluster or Namespaced scope.
+    pub scope: Scope,
+}
+
+/// Builds an `ApiResource` from group, version, kind, plural, and scope.
+pub fn ApiResource.new(
+    group: str,
+    version: str,
+    kind: str,
+    plural: str,
+    scope: Scope,
+) -> ApiResource {
+    let api_version = if group.is_empty() {
+        version.clone()
+    } else {
+        "$group/$version"
+    }
+    ApiResource {
+        group: group.clone(),
+        version: version.clone(),
+        api_version,
+        kind: kind.clone(),
+        plural: plural.clone(),
+        scope,
+    }
+}
+
+/// Returns the API collection URL path (without leading base URL).
+///
+/// Examples:
+/// - Core namespaced: `/api/v1/namespaces/default/pods`
+/// - Core cluster: `/api/v1/namespaces`
+/// - Grouped namespaced: `/apis/apps/v1/namespaces/default/deployments`
+/// - Grouped cluster: `/apis/rbac.authorization.k8s.io/v1/clusterroles`
+pub fn ApiResource.url_path(ar: ApiResource, ns: Option<str>) -> str {
+    let prefix = if ar.group.is_empty() {
+        "/api/${ar.version}"
+    } else {
+        "/apis/${ar.group}/${ar.version}"
+    }
+    if ns is .Some(n) {
+        if !n.is_empty() {
+            return "$prefix/namespaces/$n/${ar.plural}"
+        }
+    }
+    "$prefix/${ar.plural}"
+}
+
+/// Returns the API URL path for a single named resource.
+pub fn ApiResource.item_url_path(ar: ApiResource, ns: Option<str>, name: str) -> str {
+    let base = ar.url_path(ns)
+    "$base/$name"
+}
+
+/// Trait implemented by any Kubernetes object (typed or `DynamicObject`) that carries `ObjectMeta`.
+pub trait HasObjectMeta {
+    /// Returns a view of this object's `ObjectMeta`.
+    fn object_meta(obj: Self) -> view ObjectMeta from { obj }
+}
+
+/// Trait implemented by Kubernetes resource types usable with `Api<K>`.
+pub trait Resource {
+    /// Returns the static `ApiResource` descriptor for this type.
+    fn api_resource() -> ApiResource
+    /// Returns a view of this object's `ObjectMeta`.
+    fn meta(obj: Self) -> view ObjectMeta from { obj }
+}
+
+/// Returns the resource's name from its `ObjectMeta`.
+pub fn resource_name<K: Resource>(obj: K) -> Option<str> {
+    if obj.meta().name is .Some(n) {
+        .Some(n.clone())
+    } else {
+        .None
+    }
+}
+
+/// Returns the resource's namespace from its `ObjectMeta`.
+pub fn resource_namespace<K: Resource>(obj: K) -> Option<str> {
+    if obj.meta().r#namespace is .Some(ns) {
+        .Some(ns.clone())
+    } else {
+        .None
+    }
+}
+
+/// Returns the resource's `resourceVersion` from its `ObjectMeta`.
+pub fn resource_version<K: Resource>(obj: K) -> Option<str> {
+    if obj.meta().resource_version is .Some(rv) {
+        .Some(rv.clone())
+    } else {
+        .None
+    }
+}

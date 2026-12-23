@@ -1,0 +1,142 @@
+namespace kube
+
+/// Unstructured Kubernetes resource for working with CRDs or arbitrary GVKs
+/// via `Api.namespaced_with<DynamicObject>` / `Api.all_with<DynamicObject>`.
+///
+/// Mirrors `kube-rs`'s `DynamicObject`: strongly typed `types` (`TypeMeta`) and
+/// `metadata` (`ObjectMeta`), plus `data` mapping any additional top-level keys
+/// (such as `"spec"`, `"status"`, `"data"`) to their raw JSON value strings.
+@derive(std.Eq, std.Show)
+pub struct DynamicObject {
+    pub types: Option<TypeMeta> = .None,
+    pub metadata: ObjectMeta = ObjectMeta {},
+    pub data: Map<str, str> = Map.new(),
+}
+
+/// Creates a new `DynamicObject` with `name` and `TypeMeta` derived from `ar`.
+pub fn DynamicObject.new(name: str, ar: ApiResource) -> DynamicObject {
+    DynamicObject {
+        types: .Some(TypeMeta {
+            api_version: ar.api_version.clone(),
+            kind: ar.kind.clone(),
+        }),
+        metadata: ObjectMeta.named(name),
+        data: Map.new(),
+    }
+}
+
+/// Sets `metadata.namespace` on a `DynamicObject`.
+pub fn DynamicObject.within(move obj: DynamicObject, ns: str) -> DynamicObject {
+    let meta = ObjectMeta { r#namespace: .Some(ns.clone()), ..obj.metadata }
+    DynamicObject { metadata: meta, ..obj }
+}
+
+/// Inserts or replaces a top-level raw JSON field (e.g. `"spec"`, `"status"`).
+pub fn DynamicObject.with_field(
+    move obj: DynamicObject,
+    key: str,
+    raw_json: str,
+) -> DynamicObject {
+    let data = obj.data
+    data.insert(move key.clone(), move raw_json.clone())
+    DynamicObject { data, ..obj }
+}
+
+/// Parses a top-level raw JSON field into a `std.json.Value`.
+pub fn DynamicObject.field_value(
+    obj: DynamicObject,
+    key: str,
+) -> Option<std.json.Value> fails { Error } {
+    if obj.data.get_view(key) is .Some(raw) {
+        let res = try std.json.Value.parse(raw)
+        match res {
+            .Ok(v) => .Some(v),
+            .Err(err) => fail Error.from_json(err),
+        }
+    } else {
+        .None
+    }
+}
+
+impl std.Json for DynamicObject {
+    fn to_json(x: DynamicObject, mut out: [u8], mut at: u64) {
+        let w = std.json.Writer.new()
+        w.begin_object()
+        if x.types is .Some(tm) {
+            if !tm.api_version.is_empty() {
+                w.field_str("apiVersion", tm.api_version)
+            }
+            if !tm.kind.is_empty() {
+                w.field_str("kind", tm.kind)
+            }
+        }
+        w.field("metadata", x.metadata)
+        x.data.for_each { k, v =>
+            if k != "apiVersion" && k != "kind" && k != "metadata" {
+                let raw_res = try w.field_raw(k, v)
+                if raw_res.is_err() {
+                    w.field_null(k)
+                }
+            }
+        }
+        w.end_object()
+        std.json.put(mut out, mut at, w.finish())
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> DynamicObject fails { std.json.Bad } {
+        DynamicObject.from_json_at(bytes, mut at, 0)?
+    }
+
+    fn from_json_at(
+        bytes: [u8],
+        mut at: u64,
+        depth: u64,
+    ) -> DynamicObject fails { std.json.Bad } {
+        let raw_obj = std.json.raw_value_at(bytes, mut at, depth)?
+        let raw_bytes = std.bytes.of_str(raw_obj)
+        let slice = raw_bytes.view_of()
+        let cur = std.json.Cursor.new(slice)
+
+        let api_version: str = ""
+        let kind: str = ""
+        let has_types = false
+        let metadata = ObjectMeta {}
+        let data: Map<str, str> = Map.new()
+
+        loop () {
+            let .Some(field) = cur.next_field()? else { break }
+            let key = field.key_str()?
+            if key == "apiVersion" {
+                api_version = field.value.as_str()?
+                has_types = true
+            } else if key == "kind" {
+                kind = field.value.as_str()?
+                has_types = true
+            } else if key == "metadata" {
+                metadata = field.value.decode<ObjectMeta>()?
+            } else {
+                let val_bytes = field.value.raw()?
+                let val_raw = std.text.from_utf8_slice(val_bytes) ?? "null"
+                data.insert(move key, move val_raw)
+            }
+        }
+
+        let types: Option<TypeMeta> = if has_types {
+            .Some(TypeMeta { api_version, kind })
+        } else {
+            .None
+        }
+
+        DynamicObject { types, metadata, data }
+    }
+
+    fn absent() -> DynamicObject fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, field: .None, expected: "DynamicObject", found: .Missing }
+    }
+}
+
+impl HasObjectMeta for DynamicObject {
+    fn object_meta(obj: DynamicObject) -> view ObjectMeta {
+        obj.metadata
+    }
+}

@@ -1,0 +1,467 @@
+namespace kube.runtime
+
+// ============================================================================
+// Local Mock HTTP Client for Runtime Tests
+// ============================================================================
+
+priv struct RuntimeRecordedReq {
+    method: http.Method,
+    url: str,
+    impersonate_user: Option<str>,
+    impersonate_uid: Option<str>,
+    impersonate_groups: Vec<str>,
+    impersonate_extra: Vec<str>,
+    total_timeout_ms: u64,
+}
+
+priv struct RuntimeMockResp {
+    status: u16,
+    chunks: Vec<str>,
+}
+
+priv struct RuntimeStream {
+    chunks: Vec<str>,
+    cursor: u64,
+    alive: bool,
+}
+
+priv struct RuntimeMockState {
+    recorded: Vec<RuntimeRecordedReq>,
+    queued: Vec<RuntimeMockResp>,
+    next_idx: u64,
+    streams: Vec<RuntimeStream>,
+}
+
+priv fn make_runtime_mock(
+    move responses: Vec<RuntimeMockResp>,
+) -> std.sync.Shared<std.sync.Mutex<RuntimeMockState>> {
+    std.sync.Shared.new_mutex(RuntimeMockState {
+        recorded: [],
+        queued: responses,
+        next_idx: 0,
+        streams: [],
+    })
+}
+
+priv layer RuntimeMockServer(
+    state: std.sync.Shared<std.sync.Mutex<RuntimeMockState>>,
+): http.Client {
+    let cap: http.BodyMintCap = http.next_client_issuer()
+
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        let rec = RuntimeRecordedReq {
+            method: req.method,
+            url: req.url.clone(),
+            impersonate_user: req.headers.get("Impersonate-User"),
+            impersonate_uid: req.headers.get("Impersonate-Uid"),
+            impersonate_groups: req.headers.get_all("Impersonate-Group"),
+            impersonate_extra: req.headers.get_all("Impersonate-Extra-scope"),
+            total_timeout_ms: req.timeout.total_ms,
+        }
+        let opened_info: Result<(u16, u32), http.ClientError> = state.with_mutex { mut st =>
+            st.recorded.push(move rec)
+            if st.next_idx >= st.queued.len() {
+                .Err(http.ClientError.Request {
+                    method: req.method,
+                    url: req.url.clone(),
+                    kind: http.RequestError.Transport { detail: "mock queue exhausted" },
+                })
+            } else {
+                let idx = st.next_idx
+                st.next_idx += 1
+                let resp = st.queued[idx].clone()
+                let slot = st.streams.len().to_u32()
+                st.streams.push(RuntimeStream {
+                    chunks: resp.chunks,
+                    cursor: 0,
+                    alive: true,
+                })
+                .Ok((resp.status, slot))
+            }
+        }
+        match opened_info {
+            .Ok((status, slot)) => {
+                let handle = http.BodyHandle.mint(cap, slot, 1)
+                http.OpenedResponse.new(status, http.ClientHeaders.new(), move handle)
+            }
+            .Err(err) => fail err,
+        }
+    }
+
+    fn read_body(
+        mut handle: http.BodyHandle,
+        max_bytes: u64,
+    ) -> http.ClientBodyChunk fails { http.ClientError } {
+        let _ = max_bytes
+        let .Some((slot, _)) = http.BodyHandle.parts(cap, handle) else {
+            fail http.ClientError.Request {
+                method: http.Method.Get,
+                url: "",
+                kind: http.RequestError.BodyRead { detail: "invalid body handle" },
+            }
+        }
+        let slot_idx = slot.to_u64()
+        let chunk: http.ClientBodyChunk = state.with_mutex { mut st =>
+            let s = st.streams[slot_idx]
+            if !s.alive || s.cursor >= s.chunks.len() {
+                http.ClientBodyChunk { data: [], done: true }
+            } else {
+                let data = std.bytes.of_str(s.chunks[s.cursor])
+                let next_cur = s.cursor + 1
+                let done = next_cur >= s.chunks.len()
+                st.streams[slot_idx] = RuntimeStream {
+                    chunks: s.chunks,
+                    cursor: next_cur,
+                    alive: s.alive,
+                }
+                http.ClientBodyChunk { data, done }
+            }
+        }
+        chunk
+    }
+
+    fn close_body(move handle: http.BodyHandle) fails { http.ClientError } {
+        let .Some((slot, _)) = http.BodyHandle.unpack(cap, move handle) else {
+            return
+        }
+        let slot_idx = slot.to_u64()
+        state.with_mutex { mut st =>
+            if slot_idx < st.streams.len() {
+                let s = st.streams[slot_idx]
+                st.streams[slot_idx] = RuntimeStream {
+                    chunks: s.chunks,
+                    cursor: s.cursor,
+                    alive: false,
+                }
+            }
+        }
+    }
+
+    fn execute_all(
+        reqs: [http.ClientRequest],
+        max_in_flight: u64,
+    ) -> Vec<Result<http.ClientResponse, http.ClientError>> {
+        let _ = reqs
+        let _ = max_in_flight
+        []
+    }
+}
+
+// ============================================================================
+// Backoff & Client Hardening Tests
+// ============================================================================
+
+test "BackoffConfig computes capped exponential delays safely" {
+    let b = BackoffConfig { initial_ms: 100, max_ms: 1000, factor: 2 }
+    assert b.delay_ms(0) == 0
+    assert b.delay_ms(1) == 100
+    assert b.delay_ms(2) == 200
+    assert b.delay_ms(3) == 400
+    assert b.delay_ms(4) == 800
+    assert b.delay_ms(5) == 1000
+    assert b.delay_ms(50) == 1000
+}
+
+test "Client read_only blocks all mutations without issuing HTTP requests" {
+    let pod_json = "{\"apiVersion\":\"v1\",\"kind\":\"Pod\",\"metadata\":{\"name\":\"web-0\",\"namespace\":\"default\"}}"
+    let state = make_runtime_mock([
+        RuntimeMockResp { status: 200, chunks: [pod_json] },
+    ])
+    defer { std.sync.Shared.release_mutex(move state) }
+
+    let cfg = kube.Config.new("https://k8s.local").with_read_only(true)
+    let client = kube.Client.new(cfg)
+    assert client.is_read_only()
+    let pods = kube.Api.namespaced<kube.core.v1.Pod>(client, "default")
+
+    provide { RuntimeMockServer(state) } {
+        // GET is allowed
+        let p = pods.get("web-0")?
+        assert p.metadata.name == .Some("web-0")
+
+        // POST / PUT / PATCH / DELETE are all blocked locally
+        let c_res = try pods.create(kube.PostParams.default(), p.clone())
+        match c_res {
+            .Err(err) => assert err.is_read_only(),
+            .Ok(_) => assert false,
+        }
+        let r_res = try pods.replace("web-0", kube.PostParams.default(), p)
+        match r_res {
+            .Err(err) => assert err.is_read_only(),
+            .Ok(_) => assert false,
+        }
+        let p_res = try pods.patch("web-0", kube.PatchParams.default(), kube.Patch.Merge { body: "{}" })
+        match p_res {
+            .Err(err) => assert err.is_read_only(),
+            .Ok(_) => assert false,
+        }
+        let d_res = try pods.delete("web-0", kube.DeleteParams.default())
+        match d_res {
+            .Err(err) => assert err.is_read_only(),
+            .Ok(_) => assert false,
+        }
+    }
+
+    // Only the single GET ever reached the transport!
+    state.with_mutex { st =>
+        assert st.recorded.len() == 1
+        assert st.recorded[0].method == http.Method.Get
+    }
+}
+
+test "Client attaches impersonation headers and separates request vs watch timeouts" {
+    let pod_json = "{\"apiVersion\":\"v1\",\"kind\":\"Pod\",\"metadata\":{\"name\":\"web-0\",\"namespace\":\"default\"}}"
+    let state = make_runtime_mock([
+        RuntimeMockResp { status: 200, chunks: [pod_json] },
+        RuntimeMockResp { status: 200, chunks: [] },
+    ])
+    defer { std.sync.Shared.release_mutex(move state) }
+
+    let extra: Map<str, Vec<str>> = Map.new()
+    extra.insert("scope", ["read", "debug"])
+    let cfg = kube.Config.new("https://k8s.local")
+        .with_timeout_ms(12345)
+        .with_impersonation(kube.Impersonation {
+            user: .Some("alice@example.com"),
+            uid: .Some("u-42"),
+            groups: ["devs", "ops"],
+            extra,
+        })
+    let client = kube.Client.new(cfg)
+    let pods = kube.Api.namespaced<kube.core.v1.Pod>(client, "default")
+
+    provide { RuntimeMockServer(state) } {
+        let _ = pods.get("web-0")?
+        let stream = pods.watch(kube.WatchParams.default())?
+        defer { let _ = try kube.WatchStream.close(move stream) }
+        let _ = stream.next()?
+    }
+
+    state.with_mutex { st =>
+        assert st.recorded.len() == 2
+        assert st.recorded[0].impersonate_user == .Some("alice@example.com")
+        assert st.recorded[0].impersonate_uid == .Some("u-42")
+        assert st.recorded[0].impersonate_groups.len() == 2
+        assert st.recorded[0].impersonate_extra.len() == 2
+        assert st.recorded[0].total_timeout_ms == 12345
+        // Watch stream disables total timeout ceiling!
+        assert st.recorded[1].total_timeout_ms == 0
+    }
+}
+
+// ============================================================================
+// Store<K> & Cache<K> Tests (Atomic Relist, Generation, Secondary Lookups)
+// ============================================================================
+
+priv fn make_test_pod(ns: str, name: str, owner_uid: Option<str>, app_label: str) -> kube.core.v1.Pod {
+    let labels: Map<str, str> = Map.new()
+    labels.insert("app", app_label.clone())
+    let owners: Vec<kube.OwnerReference> = []
+    if owner_uid is .Some(uid) {
+        owners.push(kube.OwnerReference {
+            api_version: "apps/v1",
+            kind: "ReplicaSet",
+            name: "rs-1",
+            uid: uid.clone(),
+        })
+    }
+    kube.core.v1.Pod {
+        metadata: kube.ObjectMeta {
+            name: .Some(name.clone()),
+            r#namespace: .Some(ns.clone()),
+            labels,
+            owner_references: owners,
+        },
+    }
+}
+
+test "Store<Pod> stages Init atomically and supports namespace, owner, and label queries" {
+    let (store, writer) = reflector_store<kube.core.v1.Pod>()
+    defer { Store.release(move store) }
+    defer { Writer.release(move writer) }
+
+    assert !store.is_synced()
+    assert store.generation() == 0
+
+    // First init: 2 pods
+    writer.apply_event(WatcherEvent.Init)
+    writer.apply_event(WatcherEvent.InitApply { object: make_test_pod("ns-a", "p1", .Some("uid-1"), "web") })
+    // Still empty & unsynced until InitDone!
+    assert store.len() == 0
+    assert !store.is_synced()
+
+    writer.apply_event(WatcherEvent.InitApply { object: make_test_pod("ns-b", "p2", .Some("uid-2"), "api") })
+    writer.apply_event(WatcherEvent.InitDone)
+
+    assert store.is_synced()
+    assert store.len() == 2
+    assert store.generation() == 1
+    assert store.get(ObjectRef.namespaced("ns-a", "p1")).is_some()
+    assert store.in_namespace("ns-a").len() == 1
+    assert store.owned_by("uid-1").len() == 1
+    assert store.with_label("app", "api").len() == 1
+
+    // Relist: while staging, readers STILL see the previous 2 pods (zero flicker!)
+    writer.apply_event(WatcherEvent.Init)
+    writer.apply_event(WatcherEvent.InitApply { object: make_test_pod("ns-a", "p3", .Some("uid-1"), "web") })
+    assert store.len() == 2
+    assert store.generation() == 1
+    assert store.get_by_name(.Some("ns-a"), "p1").is_some()
+
+    // InitDone swaps atomically
+    writer.apply_event(WatcherEvent.InitDone)
+    assert store.len() == 1
+    assert store.generation() == 2
+    assert store.get_by_name(.Some("ns-a"), "p1").is_none()
+    assert store.get_by_name(.Some("ns-a"), "p3").is_some()
+
+    // Delete missing object does not bump generation
+    writer.apply_event(WatcherEvent.Delete { object: make_test_pod("ns-a", "ghost", .None, "x") })
+    assert store.generation() == 2
+    // Delete existing object bumps generation
+    writer.apply_event(WatcherEvent.Delete { object: make_test_pod("ns-a", "p3", .None, "web") })
+    assert store.is_empty()
+    assert store.generation() == 3
+}
+
+test "Cache<DynamicObject> works seamlessly for unstructured CRDs" {
+    let ar = kube.ApiResource.new("example.com", "v1", "Widget", "widgets", kube.Scope.Namespaced)
+    let w1 = kube.DynamicObject.new("w1", ar).within("default").with_field("spec", "{\"size\":1}")
+
+    let cache = Cache.new<kube.DynamicObject>()
+    cache.apply_event(WatcherEvent.Init)
+    cache.apply_event(WatcherEvent.InitApply { object: w1 })
+    cache.apply_event(WatcherEvent.InitDone)
+
+    assert cache.is_synced()
+    assert cache.len() == 1
+    assert cache.generation() == 1
+    assert cache.get_by_name_view(.Some("default"), "w1").is_some()
+}
+
+// ============================================================================
+// Resilient Watcher<K> & Reflector<K> Fault-Injection Tests
+// ============================================================================
+
+test "Reflector handles paginated list, bookmarks, Apply/Delete, EOF reconnect, and 410 Gone relist" {
+    // 1. Page 1 of initial list (with continue token)
+    let list_p1 = "{\"apiVersion\":\"v1\",\"kind\":\"PodList\",\"metadata\":{\"resourceVersion\":\"100\",\"continue\":\"c1\"},\"items\":[{\"apiVersion\":\"v1\",\"kind\":\"Pod\",\"metadata\":{\"name\":\"p1\",\"namespace\":\"default\",\"resourceVersion\":\"99\"}}]}"
+    // 2. Page 2 of initial list (final page)
+    let list_p2 = "{\"apiVersion\":\"v1\",\"kind\":\"PodList\",\"metadata\":{\"resourceVersion\":\"100\"},\"items\":[{\"apiVersion\":\"v1\",\"kind\":\"Pod\",\"metadata\":{\"name\":\"p2\",\"namespace\":\"default\",\"resourceVersion\":\"100\"}}]}"
+    // 3. First watch stream: BOOKMARK (RV 101) -> ADDED p3 (RV 102) -> EOF
+    let watch_1 = "{\"type\":\"BOOKMARK\",\"object\":{\"metadata\":{\"resourceVersion\":\"101\"}}}\n{\"type\":\"ADDED\",\"object\":{\"apiVersion\":\"v1\",\"kind\":\"Pod\",\"metadata\":{\"name\":\"p3\",\"namespace\":\"default\",\"resourceVersion\":\"102\"}}}\n"
+    // 4. Second watch stream (resumed from RV 102): DELETED p1 -> ERROR 410 Gone!
+    let watch_2 = "{\"type\":\"DELETED\",\"object\":{\"apiVersion\":\"v1\",\"kind\":\"Pod\",\"metadata\":{\"name\":\"p1\",\"namespace\":\"default\",\"resourceVersion\":\"103\"}}}\n{\"type\":\"ERROR\",\"object\":{\"kind\":\"Status\",\"status\":\"Failure\",\"reason\":\"Expired\",\"code\":410}}\n"
+    // 5. Relist after 410 Gone: only p2 and p3 remain
+    let relist_page = "{\"apiVersion\":\"v1\",\"kind\":\"PodList\",\"metadata\":{\"resourceVersion\":\"200\"},\"items\":[{\"apiVersion\":\"v1\",\"kind\":\"Pod\",\"metadata\":{\"name\":\"p2\",\"namespace\":\"default\",\"resourceVersion\":\"100\"}},{\"apiVersion\":\"v1\",\"kind\":\"Pod\",\"metadata\":{\"name\":\"p3\",\"namespace\":\"default\",\"resourceVersion\":\"102\"}}]}"
+
+    let state = make_runtime_mock([
+        RuntimeMockResp { status: 200, chunks: [list_p1] },
+        RuntimeMockResp { status: 200, chunks: [list_p2] },
+        RuntimeMockResp { status: 200, chunks: [watch_1] },
+        RuntimeMockResp { status: 200, chunks: [watch_2] },
+        RuntimeMockResp { status: 200, chunks: [relist_page] },
+    ])
+    defer { std.sync.Shared.release_mutex(move state) }
+
+    let (store, writer) = reflector_store<kube.core.v1.Pod>()
+    defer { Store.release(move store) }
+
+    let client = kube.Client.new(kube.Config.new("https://k8s.local"))
+    let pods = kube.Api.namespaced<kube.core.v1.Pod>(client, "default")
+    let watcher = Watcher.new(
+        pods,
+        WatcherConfig {
+            page_size: 1,
+            backoff: BackoffConfig { initial_ms: 10, max_ms: 50, factor: 2 },
+        },
+    )
+    let refl = Reflector.new(move watcher, move writer)
+
+    provide { std.sys.Clock.Fixed } {
+        provide { RuntimeMockServer(state) } {
+            defer { Reflector.close(move refl) }
+
+            // Initial sync across 2 paginated pages
+            refl.sync_initial()?
+            assert store.is_synced()
+            assert store.len() == 2
+            assert store.generation() == 1
+            assert refl.resource_version() == .Some("100")
+
+            // Next step consumes BOOKMARK (101) silently, then yields Apply(p3, RV 102)
+            let ev1 = refl.step()?
+            assert ev1 is WatcherEvent.Apply { .. }
+            assert store.len() == 3
+            assert store.generation() == 2
+            assert refl.resource_version() == .Some("102")
+
+            // Watch 1 hit EOF -> automatically reconnects Watch 2 at RV 102 -> yields Delete(p1)
+            let ev2 = refl.step()?
+            assert ev2 is WatcherEvent.Delete { .. }
+            assert store.len() == 2
+            assert store.get_by_name(.Some("default"), "p1").is_none()
+            assert store.generation() == 3
+
+            // Watch 2 yields 410 Gone -> triggers automatic relist!
+            let ev3 = refl.step()?
+            assert ev3 is WatcherEvent.Init
+            assert refl.relist_count() == 1
+
+            // Finish relist
+            refl.sync_initial()?
+            assert store.len() == 2
+            assert store.generation() == 4
+            assert refl.resource_version() == .Some("200")
+        }
+    }
+
+    // Verify wire URLs: pagination continue token + watch RV resumption!
+    state.with_mutex { st =>
+        assert st.recorded.len() == 5
+        assert st.recorded[0].url.contains("limit=1")
+        assert st.recorded[1].url.contains("continue=c1")
+        assert st.recorded[2].url.contains("watch=true")
+        assert st.recorded[2].url.contains("resourceVersion=100")
+        assert st.recorded[3].url.contains("resourceVersion=102")
+        assert st.recorded[4].url.contains("limit=1")
+    }
+}
+
+test "Watcher retries transient 503 errors with backoff and respects max_consecutive_errors" {
+    let err_503 = "{\"kind\":\"Status\",\"status\":\"Failure\",\"reason\":\"ServiceUnavailable\",\"code\":503}"
+    let ok_list = "{\"apiVersion\":\"v1\",\"kind\":\"PodList\",\"metadata\":{\"resourceVersion\":\"1\"},\"items\":[]}"
+
+    let state = make_runtime_mock([
+        RuntimeMockResp { status: 503, chunks: [err_503.clone()] },
+        RuntimeMockResp { status: 503, chunks: [err_503.clone()] },
+        RuntimeMockResp { status: 200, chunks: [ok_list] },
+    ])
+    defer { std.sync.Shared.release_mutex(move state) }
+
+    let client = kube.Client.new(kube.Config.new("https://k8s.local"))
+    let pods = kube.Api.namespaced<kube.core.v1.Pod>(client, "default")
+    let w = Watcher.new(
+        pods,
+        WatcherConfig {
+            backoff: BackoffConfig { initial_ms: 50, max_ms: 200, factor: 2 },
+            max_consecutive_errors: .Some(4),
+        },
+    )
+
+    provide { std.sys.Clock.Fixed } {
+        provide { RuntimeMockServer(state) } {
+            defer { Watcher.close(move w) }
+
+            let ev1 = w.next()?
+            assert ev1 is WatcherEvent.Init
+            // Retries through two 503s and succeeds on the 3rd attempt!
+            let ev2 = w.next()?
+            assert ev2 is WatcherEvent.InitDone
+        }
+    }
+
+    state.with_mutex { st =>
+        assert st.recorded.len() == 3
+    }
+}

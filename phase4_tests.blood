@@ -1,0 +1,229 @@
+namespace kube
+
+// ============================================================================
+// WebSocket Exec & PortForward Framing Unit Tests
+// ============================================================================
+
+test "ExecParams, PortForwardParams, and ws_url_for build valid Kubernetes WS URLs" {
+    let ep = ExecParams {
+        container: .Some("app"),
+        command: ["sh", "-c", "echo hi"],
+        stdin: true,
+        stdout: true,
+        stderr: true,
+        tty: true,
+    }
+    let eq = ep.to_query()
+    assert eq.contains("container=app")
+    assert eq.contains("command=sh")
+    assert eq.contains("command=-c")
+    assert eq.contains("command=echo%20hi")
+    assert eq.contains("stdin=true")
+    assert eq.contains("tty=true")
+
+    let pf = PortForwardParams { ports: [8080, 9090] }
+    assert pf.to_query() == "ports=8080&ports=9090"
+
+    assert ws_url_for("https://k8s.local:6443", "/api/v1/namespaces/default/pods/p1/exec", "stdout=true")
+        == "wss://k8s.local:6443/api/v1/namespaces/default/pods/p1/exec?stdout=true"
+    assert ws_url_for("http://127.0.0.1:8001", "/api/v1/namespaces/default/pods/p1/portforward", "ports=80")
+        == "ws://127.0.0.1:8001/api/v1/namespaces/default/pods/p1/portforward?ports=80"
+}
+
+test "WebSocket channel frame encoding and decoding for exec and portforward" {
+    // Stdout frame (channel 1)
+    let out_bytes = std.bytes.of_str("hello\n")
+    let out_frame = encode_channel_frame(CHANNEL_STDOUT, out_bytes.view_of())
+    assert out_frame[0] == 1
+    let dec_out = decode_exec_frame(out_frame.view_of())?
+    match dec_out {
+        ExecFrame.Stdout { data } => assert std.text.from_utf8(data)? == "hello\n",
+        _ => assert false,
+    }
+
+    // Stderr frame (channel 2)
+    let err_bytes = std.bytes.of_str("warn")
+    let err_frame = encode_channel_frame(CHANNEL_STDERR, err_bytes.view_of())
+    let dec_err = decode_exec_frame(err_frame.view_of())?
+    match dec_err {
+        ExecFrame.Stderr { data } => assert std.text.from_utf8(data)? == "warn",
+        _ => assert false,
+    }
+
+    // Error Status frame (channel 3)
+    let st_json = std.bytes.of_str("{\"kind\":\"Status\",\"status\":\"Success\",\"code\":200}")
+    let st_frame = encode_channel_frame(CHANNEL_ERROR, st_json.view_of())
+    let dec_st = decode_exec_frame(st_frame.view_of())?
+    match dec_st {
+        ExecFrame.Error { status } => assert status.is_success(),
+        _ => assert false,
+    }
+
+    // Resize frame (channel 4) and v5 close stdin ([255, 0])
+    let rsz = encode_resize_frame(120, 40)
+    assert rsz[0] == CHANNEL_RESIZE
+    let rsz_body = std.text.from_utf8_slice(rsz.view_of()[1..rsz.len()]) ?? ""
+    assert rsz_body == "{\"Width\":120,\"Height\":40}"
+
+    let close_stdin = encode_close_stdin_frame()
+    assert close_stdin.len() == 2
+    assert close_stdin[0] == 255
+    assert close_stdin[1] == 0
+
+    // PortForward frame (channel 0 = port 0 data)
+    let pf_payload = std.bytes.of_str("PING")
+    let pf_frame = encode_channel_frame(0, pf_payload.view_of())
+    let (ch, data) = decode_portforward_frame(pf_frame.view_of())?
+    assert ch == 0
+    assert std.text.from_utf8(data)? == "PING"
+}
+
+// ============================================================================
+// Real Loopback TCP/HTTP & WebSocket 101 Integration Tests
+// ============================================================================
+
+priv fn read_http_request_head(fd: std.os.Fd) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let buf = std.bytes.Bytes.new()
+    loop () {
+        let n = std.sys.Net.recv(fd, mut buf)?
+        if n == 0 {
+            break
+        }
+        let text = buf.to_str() ?? ""
+        if text.contains("\r\n\r\n") {
+            return text
+        }
+    }
+    buf.to_str() ?? ""
+}
+
+priv fn extract_header_value(raw_req: str, header_prefix: str) -> Option<str> {
+    let lines = raw_req.lines()
+    for line in lines {
+        if line.starts_with(header_prefix) {
+            let val: view str = line[header_prefix.len()..line.len()]
+            return .Some(val.trim())
+        }
+    }
+    .None
+}
+
+priv fn serve_one_pod_http(listener: std.os.Fd) needs { std.sys.Net } {
+    let acc = try std.sys.Net.accept(listener)
+    let .Ok(conn) = acc else { return }
+    defer { std.sys.Net.close_quiet(move conn) }
+
+    let _ = try read_http_request_head(conn)
+    let body = "{\"apiVersion\":\"v1\",\"kind\":\"Pod\",\"metadata\":{\"name\":\"loopback-pod\",\"namespace\":\"default\",\"resourceVersion\":\"42\"}}"
+    let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body"
+    let raw = std.bytes.of_str(resp)
+    let _ = try std.sys.Net.send(conn, raw.view_of())
+}
+
+test "Real loopback TCP/HTTP integration test with Api<Pod>.get over http.ClientFetch" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+        let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7F00_0001 }, port: 0 }
+        let listener = std.sys.Net.listen(addr, std.sys.ListenOptions {})?
+        defer { std.sys.Net.close_quiet(move listener) }
+        let port = std.sys.Net.local_port(listener)?
+
+        scope {
+            let srv = fork {
+                serve_one_pod_http(listener)
+            }
+            defer { srv.join() }
+
+            let fetch_cfg = http.ClientFetchConfig {
+                allow_http: true,
+                allow_private_ips: true,
+            }
+            provide { http.ClientFetch(fetch_cfg) } {
+                let cfg = Config.new("http://127.0.0.1:$port").with_bearer("loopback-tok")
+                let client = Client.new(cfg)
+                let pods = Api.namespaced<kube.core.v1.Pod>(client, "default")
+                let pod = pods.get("loopback-pod")?
+                assert pod.metadata.name == .Some("loopback-pod")
+                assert pod.metadata.resource_version == .Some("42")
+            }
+        }
+    }
+}
+
+priv fn serve_one_exec_ws(listener: std.os.Fd) needs { std.sys.Net } {
+    let acc = try std.sys.Net.accept(listener)
+    let .Ok(conn) = acc else { return }
+    defer { std.sys.Net.close_quiet(move conn) }
+
+    let req_res = try read_http_request_head(conn)
+    let .Ok(req_text) = req_res else { return }
+    let .Some(ws_key) = extract_header_value(req_text, "Sec-WebSocket-Key:") else { return }
+    let accept_key = http.websocket_accept_key(ws_key)
+
+    let upgrade = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: $accept_key\r\nSec-WebSocket-Protocol: v5.channel.k8s.io\r\n\r\n"
+    let up_bytes = std.bytes.of_str(upgrade)
+    let _ = try std.sys.Net.send(conn, up_bytes.view_of())
+
+    // Send stdout frame (channel 1: "hi from pod\n")
+    let stdout_data = std.bytes.of_str("hi from pod\n")
+    let f1_payload = encode_channel_frame(CHANNEL_STDOUT, stdout_data.view_of())
+    let f1 = http.ws_encode_frame(true, http.WS_OPCODE_BINARY, f1_payload.view_of(), .None)
+    let _ = try std.sys.Net.send(conn, f1.view_of())
+
+    // Send Status Success frame (channel 3)
+    let status_data = std.bytes.of_str("{\"kind\":\"Status\",\"status\":\"Success\",\"code\":200}")
+    let f2_payload = encode_channel_frame(CHANNEL_ERROR, status_data.view_of())
+    let f2 = http.ws_encode_frame(true, http.WS_OPCODE_BINARY, f2_payload.view_of(), .None)
+    let _ = try std.sys.Net.send(conn, f2.view_of())
+
+    // Send normal WebSocket close frame
+    let close_code: Vec<u8> = [0x03, 0xE8]
+    let f3 = http.ws_encode_frame(true, http.WS_OPCODE_CLOSE, close_code.view_of(), .None)
+    let _ = try std.sys.Net.send(conn, f3.view_of())
+}
+
+test "Real loopback WebSocket exec session exchanges v5.channel.k8s.io frames" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+        let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7F00_0001 }, port: 0 }
+        let listener = std.sys.Net.listen(addr, std.sys.ListenOptions {})?
+        defer { std.sys.Net.close_quiet(move listener) }
+        let port = std.sys.Net.local_port(listener)?
+
+        scope {
+            let srv = fork {
+                serve_one_exec_ws(listener)
+            }
+            defer { srv.join() }
+
+            let cfg = Config.new("http://127.0.0.1:$port").with_bearer("ws-tok")
+            let client = Client.new(cfg)
+            let pods = Api.namespaced<kube.core.v1.Pod>(client, "default")
+            let dial = http.WsDialConfig {
+                allow_insecure: true,
+                allow_private_ips: true,
+                connect_timeout_ms: 5000,
+            }
+            let session = pods.exec(
+                "loopback-pod",
+                ExecParams { command: ["echo", "hi"] },
+                dial,
+            )?
+            defer { ExecSession.close(move session, 1000) }
+
+            let deadline = std.sys.Clock.now() + 5_000_000_000u64
+
+            let .Some(fr1) = session.next_frame(deadline)? else { assert false; return }
+            match fr1 {
+                ExecFrame.Stdout { data } => assert std.text.from_utf8(data)? == "hi from pod\n",
+                _ => assert false,
+            }
+
+            let .Some(fr2) = session.next_frame(deadline)? else { assert false; return }
+            match fr2 {
+                ExecFrame.Error { status } => assert status.is_success(),
+                _ => assert false,
+            }
+
+            assert session.next_frame(deadline)?.is_none()
+        }
+    }
+}

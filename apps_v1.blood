@@ -1,0 +1,253 @@
+namespace kube.apps.v1
+
+/// A label selector for matching resources (e.g. `DeploymentSpec.selector`).
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct LabelSelector {
+    @std.Json(omit_empty: true)
+    pub match_labels: Map<str, str> = Map.new(),
+}
+
+/// Template describing the Pods created by a Deployment.
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct PodTemplateSpec {
+    pub metadata: kube.ObjectMeta = kube.ObjectMeta {},
+    @std.Json(omit_empty: true)
+    pub spec: Option<kube.core.v1.PodSpec> = .None,
+}
+
+/// Desired state of a Kubernetes Deployment.
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct DeploymentSpec {
+    @std.Json(omit_empty: true)
+    pub replicas: Option<i32> = .None,
+    pub selector: LabelSelector = LabelSelector {},
+    pub template: PodTemplateSpec = PodTemplateSpec {},
+    @std.Json(omit_empty: true)
+    pub paused: Option<bool> = .None,
+}
+
+/// Status condition of a Deployment.
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct DeploymentCondition {
+    @std.Json(rename: "type")
+    pub r#type: str,
+    pub status: str,
+    @std.Json(omit_empty: true)
+    pub reason: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub message: Option<str> = .None,
+}
+
+/// Observed state of a Kubernetes Deployment.
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct DeploymentStatus {
+    @std.Json(omit_empty: true)
+    pub observed_generation: Option<i64> = .None,
+    @std.Json(omit_empty: true)
+    pub replicas: Option<i32> = .None,
+    @std.Json(omit_empty: true)
+    pub updated_replicas: Option<i32> = .None,
+    @std.Json(omit_empty: true)
+    pub ready_replicas: Option<i32> = .None,
+    @std.Json(omit_empty: true)
+    pub available_replicas: Option<i32> = .None,
+    @std.Json(omit_empty: true)
+    pub conditions: Vec<DeploymentCondition> = [],
+}
+
+/// Kubernetes `apps/v1` Deployment resource.
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct Deployment {
+    @std.Json(omit_empty: true)
+    pub api_version: Option<str> = .Some("apps/v1"),
+    @std.Json(omit_empty: true)
+    pub kind: Option<str> = .Some("Deployment"),
+    pub metadata: kube.ObjectMeta = kube.ObjectMeta {},
+    @std.Json(omit_empty: true)
+    pub spec: Option<DeploymentSpec> = .None,
+    @std.Json(omit_empty: true)
+    pub status: Option<DeploymentStatus> = .None,
+}
+
+impl kube.Resource for Deployment {
+    fn api_resource() -> kube.ApiResource {
+        kube.ApiResource.new("apps", "v1", "Deployment", "deployments", kube.Scope.Namespaced)
+    }
+
+    fn meta(obj: Deployment) -> view kube.ObjectMeta {
+        obj.metadata
+    }
+}
+
+impl kube.HasObjectMeta for Deployment {
+    fn object_meta(obj: Deployment) -> view kube.ObjectMeta {
+        obj.metadata
+    }
+}
+
+// ============================================================================
+// ReplicaSet
+// ============================================================================
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct ReplicaSetSpec {
+    @std.Json(omit_empty: true)
+    pub replicas: Option<i32> = .None,
+    pub selector: LabelSelector = LabelSelector {},
+    @std.Json(omit_empty: true)
+    pub template: Option<PodTemplateSpec> = .None,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct ReplicaSetStatus {
+    pub replicas: i32 = 0,
+    @std.Json(omit_empty: true)
+    pub ready_replicas: Option<i32> = .None,
+    @std.Json(omit_empty: true)
+    pub available_replicas: Option<i32> = .None,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct ReplicaSet {
+    @std.Json(omit_empty: true)
+    pub api_version: Option<str> = .Some("apps/v1"),
+    @std.Json(omit_empty: true)
+    pub kind: Option<str> = .Some("ReplicaSet"),
+    pub metadata: kube.ObjectMeta = kube.ObjectMeta {},
+    @std.Json(omit_empty: true)
+    pub spec: Option<ReplicaSetSpec> = .None,
+    @std.Json(omit_empty: true)
+    pub status: Option<ReplicaSetStatus> = .None,
+}
+
+impl kube.Resource for ReplicaSet {
+    fn api_resource() -> kube.ApiResource {
+        kube.ApiResource.new("apps", "v1", "ReplicaSet", "replicasets", kube.Scope.Namespaced)
+    }
+
+    fn meta(obj: ReplicaSet) -> view kube.ObjectMeta {
+        obj.metadata
+    }
+}
+
+impl kube.HasObjectMeta for ReplicaSet {
+    fn object_meta(obj: ReplicaSet) -> view kube.ObjectMeta {
+        obj.metadata
+    }
+}
+
+// ============================================================================
+// StatefulSet
+// ============================================================================
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct StatefulSetSpec {
+    @std.Json(omit_empty: true)
+    pub replicas: Option<i32> = .None,
+    pub service_name: str = "",
+    pub selector: LabelSelector = LabelSelector {},
+    pub template: PodTemplateSpec = PodTemplateSpec {},
+}
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct StatefulSetStatus {
+    pub replicas: i32 = 0,
+    @std.Json(omit_empty: true)
+    pub ready_replicas: Option<i32> = .None,
+    @std.Json(omit_empty: true)
+    pub current_replicas: Option<i32> = .None,
+    @std.Json(omit_empty: true)
+    pub updated_replicas: Option<i32> = .None,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct StatefulSet {
+    @std.Json(omit_empty: true)
+    pub api_version: Option<str> = .Some("apps/v1"),
+    @std.Json(omit_empty: true)
+    pub kind: Option<str> = .Some("StatefulSet"),
+    pub metadata: kube.ObjectMeta = kube.ObjectMeta {},
+    @std.Json(omit_empty: true)
+    pub spec: Option<StatefulSetSpec> = .None,
+    @std.Json(omit_empty: true)
+    pub status: Option<StatefulSetStatus> = .None,
+}
+
+impl kube.Resource for StatefulSet {
+    fn api_resource() -> kube.ApiResource {
+        kube.ApiResource.new("apps", "v1", "StatefulSet", "statefulsets", kube.Scope.Namespaced)
+    }
+
+    fn meta(obj: StatefulSet) -> view kube.ObjectMeta {
+        obj.metadata
+    }
+}
+
+impl kube.HasObjectMeta for StatefulSet {
+    fn object_meta(obj: StatefulSet) -> view kube.ObjectMeta {
+        obj.metadata
+    }
+}
+
+// ============================================================================
+// DaemonSet
+// ============================================================================
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct DaemonSetSpec {
+    pub selector: LabelSelector = LabelSelector {},
+    pub template: PodTemplateSpec = PodTemplateSpec {},
+}
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct DaemonSetStatus {
+    pub current_number_scheduled: i32 = 0,
+    pub desired_number_scheduled: i32 = 0,
+    pub number_ready: i32 = 0,
+    @std.Json(omit_empty: true)
+    pub number_available: Option<i32> = .None,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct DaemonSet {
+    @std.Json(omit_empty: true)
+    pub api_version: Option<str> = .Some("apps/v1"),
+    @std.Json(omit_empty: true)
+    pub kind: Option<str> = .Some("DaemonSet"),
+    pub metadata: kube.ObjectMeta = kube.ObjectMeta {},
+    @std.Json(omit_empty: true)
+    pub spec: Option<DaemonSetSpec> = .None,
+    @std.Json(omit_empty: true)
+    pub status: Option<DaemonSetStatus> = .None,
+}
+
+impl kube.Resource for DaemonSet {
+    fn api_resource() -> kube.ApiResource {
+        kube.ApiResource.new("apps", "v1", "DaemonSet", "daemonsets", kube.Scope.Namespaced)
+    }
+
+    fn meta(obj: DaemonSet) -> view kube.ObjectMeta {
+        obj.metadata
+    }
+}
+
+impl kube.HasObjectMeta for DaemonSet {
+    fn object_meta(obj: DaemonSet) -> view kube.ObjectMeta {
+        obj.metadata
+    }
+}

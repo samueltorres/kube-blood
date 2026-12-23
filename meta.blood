@@ -1,0 +1,85 @@
+namespace kube
+
+/// Standard Kubernetes `apiVersion` and `kind` pair.
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct TypeMeta {
+    pub api_version: str = "",
+    pub kind: str = "",
+}
+
+/// Reference to an owning Kubernetes object for garbage collection.
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct OwnerReference {
+    pub api_version: str,
+    pub kind: str,
+    pub name: str,
+    pub uid: str,
+    @std.Json(omit_empty: true)
+    pub controller: Option<bool> = .None,
+    @std.Json(omit_empty: true)
+    pub block_owner_deletion: Option<bool> = .None,
+}
+
+/// Standard Kubernetes `ObjectMeta` attached to persisted resources.
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct ObjectMeta {
+    @std.Json(omit_empty: true)
+    pub name: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub generate_name: Option<str> = .None,
+    @std.Json(rename: "namespace", omit_empty: true)
+    pub r#namespace: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub uid: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub resource_version: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub generation: Option<i64> = .None,
+    @std.Json(omit_empty: true)
+    pub creation_timestamp: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub deletion_timestamp: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub labels: Map<str, str> = Map.new(),
+    @std.Json(omit_empty: true)
+    pub annotations: Map<str, str> = Map.new(),
+    @std.Json(omit_empty: true)
+    pub finalizers: Vec<str> = [],
+    @std.Json(omit_empty: true)
+    pub owner_references: Vec<OwnerReference> = [],
+}
+
+pub fn ObjectMeta.named(name: str) -> ObjectMeta {
+    ObjectMeta { name: .Some(name.clone()) }
+}
+
+pub fn ObjectMeta.namespaced(name: str, ns: str) -> ObjectMeta {
+    ObjectMeta { name: .Some(name.clone()), r#namespace: .Some(ns.clone()) }
+}
+
+/// Metadata returned on Kubernetes list responses.
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct ListMeta {
+    @std.Json(omit_empty: true)
+    pub resource_version: Option<str> = .None,
+    @std.Json(rename: "continue", omit_empty: true)
+    pub continue_token: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub remaining_item_count: Option<i64> = .None,
+}
+
+/// Generic Kubernetes list wrapper (`PodList`, `DeploymentList`, etc.).
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct ObjectList<K> {
+    @std.Json(omit_empty: true)
+    pub api_version: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub kind: Option<str> = .None,
+    pub metadata: ListMeta = ListMeta {},
+    pub items: Vec<K> = [],
+}

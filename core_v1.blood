@@ -1,0 +1,583 @@
+namespace kube.core.v1
+
+// ============================================================================
+// Namespace
+// ============================================================================
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct NamespaceSpec {
+    @std.Json(omit_empty: true)
+    pub finalizers: Vec<str> = [],
+}
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct NamespaceStatus {
+    @std.Json(omit_empty: true)
+    pub phase: Option<str> = .None,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct Namespace {
+    @std.Json(omit_empty: true)
+    pub api_version: Option<str> = .Some("v1"),
+    @std.Json(omit_empty: true)
+    pub kind: Option<str> = .Some("Namespace"),
+    pub metadata: kube.ObjectMeta = kube.ObjectMeta {},
+    @std.Json(omit_empty: true)
+    pub spec: Option<NamespaceSpec> = .None,
+    @std.Json(omit_empty: true)
+    pub status: Option<NamespaceStatus> = .None,
+}
+
+impl kube.Resource for Namespace {
+    fn api_resource() -> kube.ApiResource {
+        kube.ApiResource.new("", "v1", "Namespace", "namespaces", kube.Scope.Cluster)
+    }
+
+    fn meta(obj: Namespace) -> view kube.ObjectMeta {
+        obj.metadata
+    }
+}
+
+impl kube.HasObjectMeta for Namespace {
+    fn object_meta(obj: Namespace) -> view kube.ObjectMeta {
+        obj.metadata
+    }
+}
+
+// ============================================================================
+// Pod
+// ============================================================================
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct EnvVar {
+    pub name: str,
+    @std.Json(omit_empty: true)
+    pub value: Option<str> = .None,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct ContainerPort {
+    pub container_port: i32,
+    @std.Json(omit_empty: true)
+    pub name: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub protocol: Option<str> = .None,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct Container {
+    pub name: str,
+    @std.Json(omit_empty: true)
+    pub image: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub image_pull_policy: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub command: Vec<str> = [],
+    @std.Json(omit_empty: true)
+    pub args: Vec<str> = [],
+    @std.Json(omit_empty: true)
+    pub env: Vec<EnvVar> = [],
+    @std.Json(omit_empty: true)
+    pub ports: Vec<ContainerPort> = [],
+}
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct PodSpec {
+    @std.Json(omit_empty: true)
+    pub containers: Vec<Container> = [],
+    @std.Json(omit_empty: true)
+    pub restart_policy: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub service_account_name: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub node_name: Option<str> = .None,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct PodCondition {
+    @std.Json(rename: "type")
+    pub r#type: str,
+    pub status: str,
+    @std.Json(omit_empty: true)
+    pub reason: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub message: Option<str> = .None,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct ContainerStatus {
+    pub name: str,
+    pub ready: bool = false,
+    pub restart_count: i32 = 0,
+    @std.Json(omit_empty: true)
+    pub image: Option<str> = .None,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct PodStatus {
+    @std.Json(omit_empty: true)
+    pub phase: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub pod_ip: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub host_ip: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub conditions: Vec<PodCondition> = [],
+    @std.Json(omit_empty: true)
+    pub container_statuses: Vec<ContainerStatus> = [],
+}
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct Pod {
+    @std.Json(omit_empty: true)
+    pub api_version: Option<str> = .Some("v1"),
+    @std.Json(omit_empty: true)
+    pub kind: Option<str> = .Some("Pod"),
+    pub metadata: kube.ObjectMeta = kube.ObjectMeta {},
+    @std.Json(omit_empty: true)
+    pub spec: Option<PodSpec> = .None,
+    @std.Json(omit_empty: true)
+    pub status: Option<PodStatus> = .None,
+}
+
+impl kube.Resource for Pod {
+    fn api_resource() -> kube.ApiResource {
+        kube.ApiResource.new("", "v1", "Pod", "pods", kube.Scope.Namespaced)
+    }
+
+    fn meta(obj: Pod) -> view kube.ObjectMeta {
+        obj.metadata
+    }
+}
+
+impl kube.HasObjectMeta for Pod {
+    fn object_meta(obj: Pod) -> view kube.ObjectMeta {
+        obj.metadata
+    }
+}
+
+// ============================================================================
+// ConfigMap
+// ============================================================================
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct ConfigMap {
+    @std.Json(omit_empty: true)
+    pub api_version: Option<str> = .Some("v1"),
+    @std.Json(omit_empty: true)
+    pub kind: Option<str> = .Some("ConfigMap"),
+    pub metadata: kube.ObjectMeta = kube.ObjectMeta {},
+    @std.Json(omit_empty: true)
+    pub data: Map<str, str> = Map.new(),
+    @std.Json(omit_empty: true)
+    pub binary_data: Map<str, str> = Map.new(),
+    @std.Json(omit_empty: true)
+    pub immutable: Option<bool> = .None,
+}
+
+impl kube.Resource for ConfigMap {
+    fn api_resource() -> kube.ApiResource {
+        kube.ApiResource.new("", "v1", "ConfigMap", "configmaps", kube.Scope.Namespaced)
+    }
+
+    fn meta(obj: ConfigMap) -> view kube.ObjectMeta {
+        obj.metadata
+    }
+}
+
+impl kube.HasObjectMeta for ConfigMap {
+    fn object_meta(obj: ConfigMap) -> view kube.ObjectMeta {
+        obj.metadata
+    }
+}
+
+// ============================================================================
+// Secret
+// ============================================================================
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct Secret {
+    @std.Json(omit_empty: true)
+    pub api_version: Option<str> = .Some("v1"),
+    @std.Json(omit_empty: true)
+    pub kind: Option<str> = .Some("Secret"),
+    pub metadata: kube.ObjectMeta = kube.ObjectMeta {},
+    @std.Json(omit_empty: true)
+    pub data: Map<str, str> = Map.new(),
+    @std.Json(omit_empty: true)
+    pub string_data: Map<str, str> = Map.new(),
+    @std.Json(rename: "type", omit_empty: true)
+    pub r#type: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub immutable: Option<bool> = .None,
+}
+
+impl kube.Resource for Secret {
+    fn api_resource() -> kube.ApiResource {
+        kube.ApiResource.new("", "v1", "Secret", "secrets", kube.Scope.Namespaced)
+    }
+
+    fn meta(obj: Secret) -> view kube.ObjectMeta {
+        obj.metadata
+    }
+}
+
+impl kube.HasObjectMeta for Secret {
+    fn object_meta(obj: Secret) -> view kube.ObjectMeta {
+        obj.metadata
+    }
+}
+
+// ============================================================================
+// Service
+// ============================================================================
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct ServicePort {
+    @std.Json(omit_empty: true)
+    pub name: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub protocol: Option<str> = .None,
+    pub port: i32,
+    @std.Json(omit_empty: true)
+    pub node_port: Option<i32> = .None,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct ServiceSpec {
+    @std.Json(rename: "type", omit_empty: true)
+    pub r#type: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub cluster_ip: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub selector: Map<str, str> = Map.new(),
+    @std.Json(omit_empty: true)
+    pub ports: Vec<ServicePort> = [],
+}
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct Service {
+    @std.Json(omit_empty: true)
+    pub api_version: Option<str> = .Some("v1"),
+    @std.Json(omit_empty: true)
+    pub kind: Option<str> = .Some("Service"),
+    pub metadata: kube.ObjectMeta = kube.ObjectMeta {},
+    @std.Json(omit_empty: true)
+    pub spec: Option<ServiceSpec> = .None,
+}
+
+impl kube.Resource for Service {
+    fn api_resource() -> kube.ApiResource {
+        kube.ApiResource.new("", "v1", "Service", "services", kube.Scope.Namespaced)
+    }
+
+    fn meta(obj: Service) -> view kube.ObjectMeta {
+        obj.metadata
+    }
+}
+
+impl kube.HasObjectMeta for Service {
+    fn object_meta(obj: Service) -> view kube.ObjectMeta {
+        obj.metadata
+    }
+}
+
+// ============================================================================
+// Event
+// ============================================================================
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct ObjectReference {
+    @std.Json(omit_empty: true)
+    pub api_version: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub kind: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub name: Option<str> = .None,
+    @std.Json(rename: "namespace", omit_empty: true)
+    pub r#namespace: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub uid: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub resource_version: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub field_path: Option<str> = .None,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct EventSource {
+    @std.Json(omit_empty: true)
+    pub component: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub host: Option<str> = .None,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct Event {
+    @std.Json(omit_empty: true)
+    pub api_version: Option<str> = .Some("v1"),
+    @std.Json(omit_empty: true)
+    pub kind: Option<str> = .Some("Event"),
+    pub metadata: kube.ObjectMeta = kube.ObjectMeta {},
+    pub involved_object: ObjectReference = ObjectReference {},
+    @std.Json(omit_empty: true)
+    pub reason: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub message: Option<str> = .None,
+    @std.Json(rename: "type", omit_empty: true)
+    pub r#type: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub count: Option<i32> = .None,
+    @std.Json(omit_empty: true)
+    pub first_timestamp: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub last_timestamp: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub source: Option<EventSource> = .None,
+}
+
+impl kube.Resource for Event {
+    fn api_resource() -> kube.ApiResource {
+        kube.ApiResource.new("", "v1", "Event", "events", kube.Scope.Namespaced)
+    }
+
+    fn meta(obj: Event) -> view kube.ObjectMeta {
+        obj.metadata
+    }
+}
+
+impl kube.HasObjectMeta for Event {
+    fn object_meta(obj: Event) -> view kube.ObjectMeta {
+        obj.metadata
+    }
+}
+
+// ============================================================================
+// Node
+// ============================================================================
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct NodeSpec {
+    @std.Json(omit_empty: true)
+    pub pod_cidr: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub provider_id: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub unschedulable: Option<bool> = .None,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct NodeCondition {
+    @std.Json(rename: "type")
+    pub r#type: str,
+    pub status: str,
+    @std.Json(omit_empty: true)
+    pub reason: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub message: Option<str> = .None,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct NodeAddress {
+    @std.Json(rename: "type")
+    pub r#type: str,
+    pub address: str,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct NodeStatus {
+    @std.Json(omit_empty: true)
+    pub capacity: Map<str, str> = Map.new(),
+    @std.Json(omit_empty: true)
+    pub allocatable: Map<str, str> = Map.new(),
+    @std.Json(omit_empty: true)
+    pub conditions: Vec<NodeCondition> = [],
+    @std.Json(omit_empty: true)
+    pub addresses: Vec<NodeAddress> = [],
+}
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct Node {
+    @std.Json(omit_empty: true)
+    pub api_version: Option<str> = .Some("v1"),
+    @std.Json(omit_empty: true)
+    pub kind: Option<str> = .Some("Node"),
+    pub metadata: kube.ObjectMeta = kube.ObjectMeta {},
+    @std.Json(omit_empty: true)
+    pub spec: Option<NodeSpec> = .None,
+    @std.Json(omit_empty: true)
+    pub status: Option<NodeStatus> = .None,
+}
+
+impl kube.Resource for Node {
+    fn api_resource() -> kube.ApiResource {
+        kube.ApiResource.new("", "v1", "Node", "nodes", kube.Scope.Cluster)
+    }
+
+    fn meta(obj: Node) -> view kube.ObjectMeta {
+        obj.metadata
+    }
+}
+
+impl kube.HasObjectMeta for Node {
+    fn object_meta(obj: Node) -> view kube.ObjectMeta {
+        obj.metadata
+    }
+}
+
+// ============================================================================
+// PersistentVolume, PersistentVolumeClaim & ServiceAccount
+// ============================================================================
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct PersistentVolumeSpec {
+    @std.Json(omit_empty: true)
+    pub capacity: Map<str, str> = Map.new(),
+    @std.Json(omit_empty: true)
+    pub access_modes: Vec<str> = [],
+    @std.Json(omit_empty: true)
+    pub storage_class_name: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub persistent_volume_reclaim_policy: Option<str> = .None,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct PersistentVolumeStatus {
+    @std.Json(omit_empty: true)
+    pub phase: Option<str> = .None,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct PersistentVolume {
+    @std.Json(omit_empty: true)
+    pub api_version: Option<str> = .Some("v1"),
+    @std.Json(omit_empty: true)
+    pub kind: Option<str> = .Some("PersistentVolume"),
+    pub metadata: kube.ObjectMeta = kube.ObjectMeta {},
+    @std.Json(omit_empty: true)
+    pub spec: Option<PersistentVolumeSpec> = .None,
+    @std.Json(omit_empty: true)
+    pub status: Option<PersistentVolumeStatus> = .None,
+}
+
+impl kube.Resource for PersistentVolume {
+    fn api_resource() -> kube.ApiResource {
+        kube.ApiResource.new("", "v1", "PersistentVolume", "persistentvolumes", kube.Scope.Cluster)
+    }
+
+    fn meta(obj: PersistentVolume) -> view kube.ObjectMeta {
+        obj.metadata
+    }
+}
+
+impl kube.HasObjectMeta for PersistentVolume {
+    fn object_meta(obj: PersistentVolume) -> view kube.ObjectMeta {
+        obj.metadata
+    }
+}
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct PersistentVolumeClaimSpec {
+    @std.Json(omit_empty: true)
+    pub access_modes: Vec<str> = [],
+    @std.Json(omit_empty: true)
+    pub volume_name: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub storage_class_name: Option<str> = .None,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct PersistentVolumeClaimStatus {
+    @std.Json(omit_empty: true)
+    pub phase: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub capacity: Map<str, str> = Map.new(),
+}
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct PersistentVolumeClaim {
+    @std.Json(omit_empty: true)
+    pub api_version: Option<str> = .Some("v1"),
+    @std.Json(omit_empty: true)
+    pub kind: Option<str> = .Some("PersistentVolumeClaim"),
+    pub metadata: kube.ObjectMeta = kube.ObjectMeta {},
+    @std.Json(omit_empty: true)
+    pub spec: Option<PersistentVolumeClaimSpec> = .None,
+    @std.Json(omit_empty: true)
+    pub status: Option<PersistentVolumeClaimStatus> = .None,
+}
+
+impl kube.Resource for PersistentVolumeClaim {
+    fn api_resource() -> kube.ApiResource {
+        kube.ApiResource.new("", "v1", "PersistentVolumeClaim", "persistentvolumeclaims", kube.Scope.Namespaced)
+    }
+
+    fn meta(obj: PersistentVolumeClaim) -> view kube.ObjectMeta {
+        obj.metadata
+    }
+}
+
+impl kube.HasObjectMeta for PersistentVolumeClaim {
+    fn object_meta(obj: PersistentVolumeClaim) -> view kube.ObjectMeta {
+        obj.metadata
+    }
+}
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct ServiceAccount {
+    @std.Json(omit_empty: true)
+    pub api_version: Option<str> = .Some("v1"),
+    @std.Json(omit_empty: true)
+    pub kind: Option<str> = .Some("ServiceAccount"),
+    pub metadata: kube.ObjectMeta = kube.ObjectMeta {},
+    @std.Json(omit_empty: true)
+    pub automount_service_account_token: Option<bool> = .None,
+}
+
+impl kube.Resource for ServiceAccount {
+    fn api_resource() -> kube.ApiResource {
+        kube.ApiResource.new("", "v1", "ServiceAccount", "serviceaccounts", kube.Scope.Namespaced)
+    }
+
+    fn meta(obj: ServiceAccount) -> view kube.ObjectMeta {
+        obj.metadata
+    }
+}
+
+impl kube.HasObjectMeta for ServiceAccount {
+    fn object_meta(obj: ServiceAccount) -> view kube.ObjectMeta {
+        obj.metadata
+    }
+}

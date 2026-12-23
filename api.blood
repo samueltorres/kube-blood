@@ -1,0 +1,460 @@
+namespace kube
+
+/// Typed Kubernetes API handle for a resource `K`, mirroring `kube-rs`'s `Api<K>`.
+@derive(std.Eq, std.Show)
+pub struct Api<K> {
+    priv client: Client,
+    priv resource: ApiResource,
+    priv r#namespace: Option<str>,
+}
+
+/// Constructs a namespaced `Api<K>` for a resource implementing `Resource`.
+pub fn Api.namespaced<K: Resource>(client: Client, ns: str) -> Api<K> {
+    Api {
+        client: client.clone(),
+        resource: K.api_resource(),
+        r#namespace: .Some(ns.clone()),
+    }
+}
+
+/// Constructs a namespaced `Api<K>` targeting the client's default namespace.
+pub fn Api.default_namespaced<K: Resource>(client: Client) -> Api<K> {
+    Api {
+        client: client.clone(),
+        resource: K.api_resource(),
+        r#namespace: .Some(client.default_namespace()),
+    }
+}
+
+/// Constructs a cluster-scoped or all-namespaces `Api<K>` for a `Resource`.
+pub fn Api.all<K: Resource>(client: Client) -> Api<K> {
+    Api {
+        client: client.clone(),
+        resource: K.api_resource(),
+        r#namespace: .None,
+    }
+}
+
+/// Constructs a namespaced `Api<K>` with an explicit `ApiResource` (e.g. for `DynamicObject`).
+pub fn Api.namespaced_with<K>(client: Client, ns: str, resource: ApiResource) -> Api<K> {
+    Api {
+        client: client.clone(),
+        resource: resource.clone(),
+        r#namespace: .Some(ns.clone()),
+    }
+}
+
+/// Constructs a cluster-scoped or all-namespaces `Api<K>` with an explicit `ApiResource`.
+pub fn Api.all_with<K>(client: Client, resource: ApiResource) -> Api<K> {
+    Api {
+        client: client.clone(),
+        resource: resource.clone(),
+        r#namespace: .None,
+    }
+}
+
+/// Returns the base collection URL path for this `Api<K>`.
+pub fn Api.resource_url<K>(api: Api<K>) -> str {
+    api.resource.url_path(api.r#namespace)
+}
+
+/// Fetches a single resource by `name`.
+pub fn Api.get<K: std.Json>(
+    api: Api<K>,
+    name: str,
+) -> K needs { http.Client } fails { Error } {
+    api.get_with(name, GetParams.default())?
+}
+
+/// Fetches a single resource by `name`, returning `.None` if the server returns 404 Not Found.
+pub fn Api.get_opt<K: std.Json>(
+    api: Api<K>,
+    name: str,
+) -> Option<K> needs { http.Client } fails { Error } {
+    let res = try api.get(name)
+    match res {
+        .Ok(v) => .Some(v),
+        .Err(err) => {
+            if err.is_not_found() {
+                .None
+            } else {
+                fail err
+            }
+        }
+    }
+}
+
+/// Fetches a single resource by `name` with explicit `GetParams`.
+pub fn Api.get_with<K: std.Json>(
+    api: Api<K>,
+    name: str,
+    params: GetParams,
+) -> K needs { http.Client } fails { Error } {
+    if name.is_empty() {
+        fail Error.InvalidRequest { detail: "resource name must not be empty" }
+    }
+    let path = api.resource.item_url_path(api.r#namespace, name)
+    let req = api.client.build_request(http.Method.Get, path, params.to_query(), .None, .None)?
+    api.client.request_json<K>(req)?
+}
+
+/// Lists resources matching `params`.
+pub fn Api.list<K: std.Json>(
+    api: Api<K>,
+    params: ListParams = ListParams.default(),
+) -> ObjectList<K> needs { http.Client } fails { Error } {
+    let path = api.resource.url_path(api.r#namespace)
+    let req = api.client.build_request(http.Method.Get, path, params.to_query(), .None, .None)?
+    api.client.request_json<ObjectList<K>>(req)?
+}
+
+/// Creates a new resource via HTTP POST.
+pub fn Api.create<K: std.Json>(
+    api: Api<K>,
+    params: PostParams,
+    data: K,
+) -> K needs { http.Client } fails { Error } {
+    let path = api.resource.url_path(api.r#namespace)
+    let body = std.json.encode(data)
+    let req = api.client.build_request(
+        http.Method.Post,
+        path,
+        params.to_query(),
+        .Some(body),
+        .Some("application/json"),
+    )?
+    api.client.request_json<K>(req)?
+}
+
+/// Replaces an existing resource by `name` via HTTP PUT.
+pub fn Api.replace<K: std.Json>(
+    api: Api<K>,
+    name: str,
+    params: PostParams,
+    data: K,
+) -> K needs { http.Client } fails { Error } {
+    if name.is_empty() {
+        fail Error.InvalidRequest { detail: "resource name must not be empty" }
+    }
+    let path = api.resource.item_url_path(api.r#namespace, name)
+    let body = std.json.encode(data)
+    let req = api.client.build_request(
+        http.Method.Put,
+        path,
+        params.to_query(),
+        .Some(body),
+        .Some("application/json"),
+    )?
+    api.client.request_json<K>(req)?
+}
+
+/// Patches a resource by `name` using Merge, Strategic, JSON Patch, or Server-Side Apply.
+pub fn Api.patch<K: std.Json>(
+    api: Api<K>,
+    name: str,
+    params: PatchParams,
+    patch: Patch,
+) -> K needs { http.Client } fails { Error } {
+    if name.is_empty() {
+        fail Error.InvalidRequest { detail: "resource name must not be empty" }
+    }
+    let path = api.resource.item_url_path(api.r#namespace, name)
+    let req = api.client.build_request(
+        http.Method.Patch,
+        path,
+        params.to_query(),
+        .Some(patch.body_str()),
+        .Some(patch.content_type()),
+    )?
+    api.client.request_json<K>(req)?
+}
+
+/// Deletes a resource by `name`. Returns `DeleteResult.Status` or `DeleteResult.Object`.
+pub fn Api.delete<K: std.Json>(
+    api: Api<K>,
+    name: str,
+    params: DeleteParams = DeleteParams.default(),
+) -> DeleteResult<K> needs { http.Client } fails { Error } {
+    if name.is_empty() {
+        fail Error.InvalidRequest { detail: "resource name must not be empty" }
+    }
+    let path = api.resource.item_url_path(api.r#namespace, name)
+    let body = params.to_body_json()
+    let ct: Option<str> = if body.is_some() { .Some("application/json") } else { .None }
+    let req = api.client.build_request(http.Method.Delete, path, params.to_query(), body, ct)?
+    let resp = api.client.execute(req)?
+
+    // Check whether the server returned a Kubernetes Status object or the deleted K object.
+    let bytes = resp.body.view_of()
+    let is_status = try {
+        let cur = std.json.Cursor.new(bytes)
+        let kind = cur.field("kind")?.as_str()?
+        kind == "Status"
+    } catch {
+        std.json.Bad { .. } => false
+    }
+
+    if is_status {
+        let st_res = try std.json.decode_bytes<Status>(bytes)
+        let st = match st_res {
+            .Ok(s) => s,
+            .Err(err) => fail Error.from_json(err),
+        }
+        return DeleteResult.Status { status: st }
+    }
+
+    let obj_res = try std.json.decode_bytes<K>(bytes)
+    let obj = match obj_res {
+        .Ok(v) => v,
+        .Err(err) => fail Error.from_json(err),
+    }
+    DeleteResult.Object { object: obj }
+}
+
+/// Fetches the `/status` subresource of a named resource.
+pub fn Api.get_status<K: std.Json>(
+    api: Api<K>,
+    name: str,
+) -> K needs { http.Client } fails { Error } {
+    if name.is_empty() {
+        fail Error.InvalidRequest { detail: "resource name must not be empty" }
+    }
+    let path = "${api.resource.item_url_path(api.r#namespace, name)}/status"
+    let req = api.client.build_request(http.Method.Get, path, "", .None, .None)?
+    api.client.request_json<K>(req)?
+}
+
+/// Replaces the `/status` subresource of a named resource.
+pub fn Api.replace_status<K: std.Json>(
+    api: Api<K>,
+    name: str,
+    params: PostParams,
+    data: K,
+) -> K needs { http.Client } fails { Error } {
+    if name.is_empty() {
+        fail Error.InvalidRequest { detail: "resource name must not be empty" }
+    }
+    let path = "${api.resource.item_url_path(api.r#namespace, name)}/status"
+    let body = std.json.encode(data)
+    let req = api.client.build_request(
+        http.Method.Put,
+        path,
+        params.to_query(),
+        .Some(body),
+        .Some("application/json"),
+    )?
+    api.client.request_json<K>(req)?
+}
+
+/// Patches the `/status` subresource of a named resource.
+pub fn Api.patch_status<K: std.Json>(
+    api: Api<K>,
+    name: str,
+    params: PatchParams,
+    patch: Patch,
+) -> K needs { http.Client } fails { Error } {
+    if name.is_empty() {
+        fail Error.InvalidRequest { detail: "resource name must not be empty" }
+    }
+    let path = "${api.resource.item_url_path(api.r#namespace, name)}/status"
+    let req = api.client.build_request(
+        http.Method.Patch,
+        path,
+        params.to_query(),
+        .Some(patch.body_str()),
+        .Some(patch.content_type()),
+    )?
+    api.client.request_json<K>(req)?
+}
+
+/// Opens a streaming Kubernetes watch over this `Api<K>`'s collection.
+///
+/// Call `stream.next()` to pull events and `WatchStream.close(move stream)` when done.
+pub fn Api.watch<K: std.Json>(
+    api: Api<K>,
+    params: WatchParams = WatchParams.default(),
+) -> WatchStream<K> needs { http.Client } fails { Error } {
+    let path = api.resource.url_path(api.r#namespace)
+    let req = api.client.build_request(http.Method.Get, path, params.to_query(), .None, .None)?
+    let opened = api.client.open_stream(req)?
+    let (_, _, body) = opened.into_parts()
+    WatchStream.from_handle<K>(move body)
+}
+
+/// Deletes a collection of resources matching `lp` via HTTP DELETE on the collection URL.
+pub fn Api.delete_collection<K: std.Json>(
+    api: Api<K>,
+    dp: DeleteParams = DeleteParams.default(),
+    lp: ListParams = ListParams.default(),
+) -> DeleteResult<ObjectList<K>> needs { http.Client } fails { Error } {
+    let path = api.resource.url_path(api.r#namespace)
+    let q1 = dp.to_query()
+    let q2 = lp.to_query()
+    let query = if q1.is_empty() {
+        q2
+    } else if q2.is_empty() {
+        q1
+    } else {
+        "$q1&$q2"
+    }
+    let body = dp.to_body_json()
+    let ct: Option<str> = if body.is_some() { .Some("application/json") } else { .None }
+    let req = api.client.build_request(http.Method.Delete, path, query, body, ct)?
+    let resp = api.client.execute(req)?
+
+    let bytes = resp.body.view_of()
+    let is_status = try {
+        let cur = std.json.Cursor.new(bytes)
+        let kind = cur.field("kind")?.as_str()?
+        kind == "Status"
+    } catch {
+        std.json.Bad { .. } => false
+    }
+
+    if is_status {
+        let st_res = try std.json.decode_bytes<Status>(bytes)
+        let st = match st_res {
+            .Ok(s) => s,
+            .Err(err) => fail Error.from_json(err),
+        }
+        return DeleteResult.Status { status: st }
+    }
+
+    let list_res = try std.json.decode_bytes<ObjectList<K>>(bytes)
+    let list = match list_res {
+        .Ok(v) => v,
+        .Err(err) => fail Error.from_json(err),
+    }
+    DeleteResult.Object { object: list }
+}
+
+/// Fetches an arbitrary named subresource (e.g. `"scale"`, `"status"`) into `S`.
+pub fn Api.get_subresource<K, S: std.Json>(
+    api: Api<K>,
+    name: str,
+    subresource: str,
+) -> S needs { http.Client } fails { Error } {
+    if name.is_empty() || subresource.is_empty() {
+        fail Error.InvalidRequest { detail: "resource name and subresource must not be empty" }
+    }
+    let path = "${api.resource.item_url_path(api.r#namespace, name)}/$subresource"
+    let req = api.client.build_request(http.Method.Get, path, "", .None, .None)?
+    api.client.request_json<S>(req)?
+}
+
+/// Creates/posts to a named subresource (e.g. `"eviction"`, `"binding"`).
+pub fn Api.create_subresource<K, Req: std.Json, Resp: std.Json>(
+    api: Api<K>,
+    name: str,
+    subresource: str,
+    params: PostParams,
+    data: Req,
+) -> Resp needs { http.Client } fails { Error } {
+    if name.is_empty() || subresource.is_empty() {
+        fail Error.InvalidRequest { detail: "resource name and subresource must not be empty" }
+    }
+    let path = "${api.resource.item_url_path(api.r#namespace, name)}/$subresource"
+    let body = std.json.encode(data)
+    let req = api.client.build_request(
+        http.Method.Post,
+        path,
+        params.to_query(),
+        .Some(body),
+        .Some("application/json"),
+    )?
+    api.client.request_json<Resp>(req)?
+}
+
+/// Replaces a named subresource via HTTP PUT.
+pub fn Api.replace_subresource<K, S: std.Json>(
+    api: Api<K>,
+    name: str,
+    subresource: str,
+    params: PostParams,
+    data: S,
+) -> S needs { http.Client } fails { Error } {
+    if name.is_empty() || subresource.is_empty() {
+        fail Error.InvalidRequest { detail: "resource name and subresource must not be empty" }
+    }
+    let path = "${api.resource.item_url_path(api.r#namespace, name)}/$subresource"
+    let body = std.json.encode(data)
+    let req = api.client.build_request(
+        http.Method.Put,
+        path,
+        params.to_query(),
+        .Some(body),
+        .Some("application/json"),
+    )?
+    api.client.request_json<S>(req)?
+}
+
+/// Patches a named subresource via HTTP PATCH.
+pub fn Api.patch_subresource<K, S: std.Json>(
+    api: Api<K>,
+    name: str,
+    subresource: str,
+    params: PatchParams,
+    patch: Patch,
+) -> S needs { http.Client } fails { Error } {
+    if name.is_empty() || subresource.is_empty() {
+        fail Error.InvalidRequest { detail: "resource name and subresource must not be empty" }
+    }
+    let path = "${api.resource.item_url_path(api.r#namespace, name)}/$subresource"
+    let req = api.client.build_request(
+        http.Method.Patch,
+        path,
+        params.to_query(),
+        .Some(patch.body_str()),
+        .Some(patch.content_type()),
+    )?
+    api.client.request_json<S>(req)?
+}
+
+/// Fetches the `/scale` subresource for a scalable workload (Deployment, StatefulSet, etc.).
+pub fn Api.get_scale<K>(
+    api: Api<K>,
+    name: str,
+) -> Scale needs { http.Client } fails { Error } {
+    api.get_subresource<K, Scale>(name, "scale")?
+}
+
+/// Patches the `/scale` subresource for a scalable workload.
+pub fn Api.patch_scale<K>(
+    api: Api<K>,
+    name: str,
+    params: PatchParams,
+    patch: Patch,
+) -> Scale needs { http.Client } fails { Error } {
+    api.patch_subresource<K, Scale>(name, "scale", params, patch)?
+}
+
+/// Fetches buffered container logs from `/log` for a Pod (or any resource exposing `/log`).
+pub fn Api.logs<K>(
+    api: Api<K>,
+    name: str,
+    params: LogParams = LogParams.default(),
+) -> str needs { http.Client } fails { Error } {
+    if name.is_empty() {
+        fail Error.InvalidRequest { detail: "resource name must not be empty" }
+    }
+    let path = "${api.resource.item_url_path(api.r#namespace, name)}/log"
+    let req = api.client.build_request(http.Method.Get, path, params.to_query(), .None, .None)?
+    let resp = api.client.execute(req)?
+    std.text.from_utf8_slice(resp.body.view_of()) ?? ""
+}
+
+/// Opens a streaming line-by-line `LogStream` from `/log` (supports `follow: true`).
+pub fn Api.log_stream<K>(
+    api: Api<K>,
+    name: str,
+    params: LogParams = LogParams.default(),
+) -> LogStream needs { http.Client } fails { Error } {
+    if name.is_empty() {
+        fail Error.InvalidRequest { detail: "resource name must not be empty" }
+    }
+    let path = "${api.resource.item_url_path(api.r#namespace, name)}/log"
+    let req = api.client.build_request(http.Method.Get, path, params.to_query(), .None, .None)?
+    let opened = api.client.open_stream(req)?
+    let (_, _, body) = opened.into_parts()
+    LogStream.from_handle(move body)
+}

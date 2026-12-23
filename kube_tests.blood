@@ -1,0 +1,296 @@
+namespace kube
+
+// ============================================================================
+// URL encoding, ApiResource paths, and Query Params
+// ============================================================================
+
+test "url_encode preserves unreserved and encodes selectors" {
+    assert url_encode("app=web,tier!=db") == "app%3Dweb%2Ctier%21%3Ddb"
+    assert url_encode("status.phase==Running") == "status.phase%3D%3DRunning"
+    assert url_encode("a-b_c.d~1") == "a-b_c.d~1"
+    assert url_encode("hello world/foo") == "hello%20world%2Ffoo"
+}
+
+test "ApiResource builds core and grouped URL paths" {
+    let pod_ar = kube.core.v1.Pod.api_resource()
+    assert pod_ar.api_version == "v1"
+    assert pod_ar.url_path(.Some("default")) == "/api/v1/namespaces/default/pods"
+    assert pod_ar.url_path(.None) == "/api/v1/pods"
+    assert pod_ar.item_url_path(.Some("prod"), "web-0") == "/api/v1/namespaces/prod/pods/web-0"
+
+    let ns_ar = kube.core.v1.Namespace.api_resource()
+    assert ns_ar.scope == Scope.Cluster
+    assert ns_ar.url_path(.None) == "/api/v1/namespaces"
+    assert ns_ar.item_url_path(.None, "kube-system") == "/api/v1/namespaces/kube-system"
+
+    let dep_ar = kube.apps.v1.Deployment.api_resource()
+    assert dep_ar.api_version == "apps/v1"
+    assert dep_ar.url_path(.Some("staging")) == "/apis/apps/v1/namespaces/staging/deployments"
+    assert dep_ar.item_url_path(.Some("staging"), "api") == "/apis/apps/v1/namespaces/staging/deployments/api"
+}
+
+test "ListParams and WatchParams encode query strings" {
+    let lp = ListParams.default()
+        .labels("app=nginx,env=prod")
+        .fields("status.phase=Running")
+        .with_limit(50)
+        .with_continue("tok-1")
+    let q = lp.to_query()
+    assert q.contains("labelSelector=app%3Dnginx%2Cenv%3Dprod")
+    assert q.contains("fieldSelector=status.phase%3DRunning")
+    assert q.contains("limit=50")
+    assert q.contains("continue=tok-1")
+
+    let wp = WatchParams.default().labels("app=nginx")
+    let wq = wp.to_query()
+    assert wq.starts_with("watch=true")
+    assert wq.contains("labelSelector=app%3Dnginx")
+    assert wq.contains("allowWatchBookmarks=true")
+}
+
+test "PatchParams and Patch content types" {
+    let pp = PatchParams.apply("kube-blood-ctrl").force_apply()
+    assert pp.to_query() == "fieldManager=kube-blood-ctrl&force=true"
+
+    let apply = Patch.Apply { body: "{}" }
+    let merge = Patch.Merge { body: "{}" }
+    let strategic = Patch.Strategic { body: "{}" }
+    let json_p = Patch.Json { body: "[]" }
+    assert apply.content_type() == "application/apply-patch+yaml"
+    assert merge.content_type() == "application/merge-patch+json"
+    assert strategic.content_type() == "application/strategic-merge-patch+json"
+    assert json_p.content_type() == "application/json-patch+json"
+}
+
+test "DeleteParams builds DeleteOptions JSON only when needed" {
+    assert DeleteParams.default().to_body_json().is_none()
+
+    let dp = DeleteParams {
+        dry_run: true,
+        grace_period_seconds: .Some(30),
+        propagation_policy: .Some(PropagationPolicy.Foreground),
+        preconditions_uid: .Some("uid-123"),
+    }
+    assert dp.to_query() == "dryRun=All"
+    let .Some(body) = dp.to_body_json() else {
+        assert false
+        return
+    }
+    assert body.contains("\"kind\":\"DeleteOptions\"")
+    assert body.contains("\"gracePeriodSeconds\":30")
+    assert body.contains("\"propagationPolicy\":\"Foreground\"")
+    assert body.contains("\"uid\":\"uid-123\"")
+}
+
+// ============================================================================
+// Kubeconfig YAML & In-Cluster Config
+// ============================================================================
+
+test "Config.from_kubeconfig_yaml parses context, bearer, CA, and client certs" {
+    // base64("FAKE-CA-PEM")   = RkFLRS1DQS1QRU0=
+    // base64("FAKE-CERT-PEM") = RkFLRS1DRVJULT1QRU0= -> let's use exact:
+    // base64("CA")   = Q0E=
+    // base64("CERT") = Q0VSVA==
+    // base64("KEY")  = S0VZ
+    let yaml_text = """
+apiVersion: v1
+kind: Config
+current-context: dev
+clusters:
+  - name: dev-cluster
+    cluster:
+      server: https://127.0.0.1:6443/
+      certificate-authority-data: Q0E=
+      insecure-skip-tls-verify: true
+  - name: prod-cluster
+    cluster:
+      server: https://prod.example.com:6443
+contexts:
+  - name: dev
+    context:
+      cluster: dev-cluster
+      user: dev-user
+      namespace: team-a
+  - name: prod
+    context:
+      cluster: prod-cluster
+      user: prod-user
+users:
+  - name: dev-user
+    user:
+      token: secret-token-123
+      client-certificate-data: Q0VSVA==
+      client-key-data: S0VZ
+  - name: prod-user
+    user:
+      username: admin
+      password: pw
+"""
+    let cfg = Config.from_kubeconfig_yaml(yaml_text)?
+    assert cfg.cluster_url == "https://127.0.0.1:6443"
+    assert cfg.default_namespace == "team-a"
+    assert cfg.auth == AuthInfo.Bearer { token: "secret-token-123" }
+    assert cfg.tls.insecure_skip_tls_verify
+    assert cfg.tls.ca_pem == .Some(std.bytes.of_str("CA"))
+    assert cfg.tls.client_cert_pem == .Some(std.bytes.of_str("CERT"))
+    assert cfg.tls.client_key_pem == .Some(std.bytes.of_str("KEY"))
+
+    // Switch context via KubeconfigOptions
+    let prod = Config.from_kubeconfig_yaml(
+        yaml_text,
+        KubeconfigOptions { context: .Some("prod") },
+    )?
+    assert prod.cluster_url == "https://prod.example.com:6443"
+    assert prod.default_namespace == "default"
+    assert prod.auth == AuthInfo.Basic { username: "admin", password: "pw" }
+}
+
+test "Config.from_kubeconfig_file resolves relative tokenFile and cert files" {
+    provide { std.sys.MemFs() } {
+        std.sys.Fs.make_dir_all("/etc/kube/certs")?
+        std.sys.write_text("/etc/kube/certs/ca.crt", "PEM-CA")?
+        std.sys.write_text("/etc/kube/certs/client.crt", "PEM-CERT")?
+        std.sys.write_text("/etc/kube/certs/client.key", "PEM-KEY")?
+        std.sys.write_text("/etc/kube/token.txt", "  file-bearer-token\n")?
+
+        let kc = """
+apiVersion: v1
+kind: Config
+current-context: local
+clusters:
+  - name: local
+    cluster:
+      server: https://localhost:8443
+      certificate-authority: certs/ca.crt
+contexts:
+  - name: local
+    context:
+      cluster: local
+      user: local-user
+      namespace: dev-ns
+users:
+  - name: local-user
+    user:
+      tokenFile: token.txt
+      client-certificate: certs/client.crt
+      client-key: certs/client.key
+"""
+        std.sys.write_text("/etc/kube/config", kc)?
+
+        let cfg = Config.from_kubeconfig_file("/etc/kube/config")?
+        assert cfg.cluster_url == "https://localhost:8443"
+        assert cfg.default_namespace == "dev-ns"
+        assert cfg.auth == AuthInfo.Bearer { token: "file-bearer-token" }
+        assert cfg.tls.ca_pem == .Some(std.bytes.of_str("PEM-CA"))
+        assert cfg.tls.client_cert_pem == .Some(std.bytes.of_str("PEM-CERT"))
+        assert cfg.tls.client_key_pem == .Some(std.bytes.of_str("PEM-KEY"))
+    }
+}
+
+test "Config.incluster and Config.infer read ServiceAccount secrets" {
+    provide { std.sys.MemFs() } {
+        std.sys.Fs.make_dir_all(INCLUSTER_SA_DIR)?
+        std.sys.write_text("$INCLUSTER_SA_DIR/token", "sa-jwt-token\n")?
+        std.sys.write_text("$INCLUSTER_SA_DIR/ca.crt", "CLUSTER-CA-PEM")?
+        std.sys.write_text("$INCLUSTER_SA_DIR/namespace", "payments\n")?
+
+        let env = std.sys.EnvMap.from([
+            ("KUBERNETES_SERVICE_HOST", "10.96.0.1"),
+            ("KUBERNETES_SERVICE_PORT", "443"),
+        ])?
+        provide { std.sys.Env.Fixed(move env) } {
+            let cfg = Config.infer()?
+            assert cfg.cluster_url == "https://10.96.0.1:443"
+            assert cfg.default_namespace == "payments"
+            assert cfg.auth == AuthInfo.Bearer { token: "sa-jwt-token" }
+            assert cfg.tls.ca_pem == .Some(std.bytes.of_str("CLUSTER-CA-PEM"))
+        }
+
+        // IPv6 host wrapping
+        let env6 = std.sys.EnvMap.from([
+            ("KUBERNETES_SERVICE_HOST", "fd00::1"),
+            ("KUBERNETES_SERVICE_PORT", "6443"),
+        ])?
+        provide { std.sys.Env.Fixed(move env6) } {
+            let cfg6 = Config.incluster()?
+            assert cfg6.cluster_url == "https://[fd00::1]:6443"
+        }
+    }
+}
+
+test "KubeTlsRoots layer supplies custom CA PEM" {
+    let pem = std.bytes.of_str("-----BEGIN CERTIFICATE-----\nTEST\n-----END CERTIFICATE-----\n")
+    provide { KubeTlsRoots(move pem) } {
+        let roots = std.sys.TlsRoots.system_roots()?
+        match roots {
+            std.sys.RootSource.Pem { bytes } => {
+                assert bytes.to_str()? == "-----BEGIN CERTIFICATE-----\nTEST\n-----END CERTIFICATE-----\n"
+            }
+            _ => assert false,
+        }
+    }
+}
+
+// ============================================================================
+// JSON Round-Trips for Core, Apps, and DynamicObject
+// ============================================================================
+
+test "Pod and Deployment JSON serialization uses Kubernetes camelCase" {
+    let labels: Map<str, str> = Map.new()
+    labels.insert("app", "web")
+
+    let pod = kube.core.v1.Pod {
+        metadata: ObjectMeta {
+            name: .Some("web-0"),
+            r#namespace: .Some("default"),
+            labels,
+        },
+        spec: .Some(kube.core.v1.PodSpec {
+            containers: [
+                kube.core.v1.Container {
+                    name: "nginx",
+                    image: .Some("nginx:1.27"),
+                    ports: [kube.core.v1.ContainerPort { container_port: 80 }],
+                }
+            ],
+            restart_policy: .Some("Always"),
+        }),
+    }
+
+    let encoded = std.json.encode(pod)
+    assert encoded.contains("\"apiVersion\":\"v1\"")
+    assert encoded.contains("\"kind\":\"Pod\"")
+    assert encoded.contains("\"namespace\":\"default\"")
+    assert encoded.contains("\"containerPort\":80")
+    assert encoded.contains("\"restartPolicy\":\"Always\"")
+
+    let decoded = std.json.decode<kube.core.v1.Pod>(encoded)?
+    assert decoded == pod
+    assert resource_name(decoded) == .Some("web-0")
+    assert resource_namespace(decoded) == .Some("default")
+}
+
+test "DynamicObject preserves arbitrary CRD fields across JSON round-trip" {
+    let ar = ApiResource.new("example.com", "v1alpha1", "Widget", "widgets", Scope.Namespaced)
+    let obj = DynamicObject.new("my-widget", ar)
+        .within("apps")
+        .with_field("spec", "{\"replicas\":3,\"color\":\"blue\"}")
+        .with_field("status", "{\"ready\":true}")
+
+    let encoded = std.json.encode(obj)
+    let decoded = std.json.decode<DynamicObject>(encoded)?
+    assert decoded.types == .Some(TypeMeta { api_version: "example.com/v1alpha1", kind: "Widget" })
+    assert decoded.metadata.name == .Some("my-widget")
+    assert decoded.metadata.r#namespace == .Some("apps")
+
+    let .Some(spec_val) = decoded.field_value("spec")? else {
+        assert false
+        return
+    }
+    assert spec_val.get_view("color").is_some()
+    let .Some(status_val) = decoded.field_value("status")? else {
+        assert false
+        return
+    }
+    assert status_val.get_view("ready").is_some()
+}

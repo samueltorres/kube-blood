@@ -1,0 +1,124 @@
+namespace kube
+
+/// Kubernetes API `Status` object returned on 4xx/5xx responses and some DELETE calls.
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct Status {
+    @std.Json(omit_empty: true)
+    pub api_version: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub kind: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub status: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub message: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub reason: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub code: Option<u16> = .None,
+}
+
+pub fn Status.is_success(s: Status) -> bool {
+    if s.status is .Some(st) {
+        st == "Success"
+    } else {
+        false
+    }
+}
+
+/// Top-level error type for `kube` operations.
+@derive(std.Eq, std.Show)
+pub enum Error {
+    /// The Kubernetes API server returned a structured `Status` error.
+    Api { status: Status },
+    /// The server returned a non-2xx HTTP status whose body was not a Kubernetes `Status`.
+    Http { status: u16, body: str },
+    /// Underlying HTTP/TLS transport failure.
+    Transport { detail: str },
+    /// JSON encoding or decoding failure.
+    Json { detail: str },
+    /// YAML parsing failure (e.g. malformed kubeconfig).
+    Yaml { detail: str },
+    /// Filesystem or I/O error.
+    Io { detail: str },
+    /// Invalid or incomplete cluster configuration.
+    Config { detail: str },
+    /// Invalid request parameters or headers.
+    InvalidRequest { detail: str },
+    /// Mutation blocked because `Config.read_only` is enabled.
+    ReadOnly { method: str, path: str },
+}
+
+pub fn Error.status_code(err: Error) -> Option<u16> {
+    match err {
+        Error.Api { status } => status.code,
+        Error.Http { status, .. } => .Some(status),
+        _ => .None,
+    }
+}
+
+pub fn Error.is_not_found(err: Error) -> bool {
+    if err.status_code() is .Some(code) {
+        code == 404
+    } else {
+        false
+    }
+}
+
+pub fn Error.is_conflict(err: Error) -> bool {
+    if err.status_code() is .Some(code) {
+        code == 409
+    } else {
+        false
+    }
+}
+
+pub fn Error.is_already_exists(err: Error) -> bool {
+    match err {
+        Error.Api { status } => {
+            if status.reason is .Some(r) {
+                r == "AlreadyExists"
+            } else if status.code is .Some(c) {
+                c == 409
+            } else {
+                false
+            }
+        }
+        _ => false,
+    }
+}
+
+pub fn Error.is_gone(err: Error) -> bool {
+    match err {
+        Error.Api { status } => {
+            if status.code is .Some(c) {
+                if c == 410 {
+                    return true
+                }
+            }
+            if status.reason is .Some(r) {
+                r == "Expired"
+            } else {
+                false
+            }
+        }
+        Error.Http { status, .. } => status == 410,
+        _ => false,
+    }
+}
+
+pub fn Error.is_read_only(err: Error) -> bool {
+    err is Error.ReadOnly { .. }
+}
+
+pub fn Error.from_http(err: http.ClientError) -> Error {
+    Error.Transport { detail: err.describe() }
+}
+
+pub fn Error.from_json(err: std.json.Bad) -> Error {
+    Error.Json { detail: err.format() }
+}
+
+pub fn Error.from_io(err: std.sys.IoError) -> Error {
+    Error.Io { detail: std.text.show(err) }
+}

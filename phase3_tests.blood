@@ -1,0 +1,192 @@
+namespace kube
+
+test "Api<Pod>.logs and streaming LogStream handle LogParams and mid-line chunk splits" {
+    let state = make_mock_state([
+        MockResponse { status: 200, chunks: ["line-a\nline-b\n"] },
+        MockResponse {
+            status: 200,
+            chunks: ["2026-12-23T10:00:00Z hel", "lo world\r\nsecond ", "line\nlast-no-newline"],
+        },
+    ])
+    defer { std.sync.Shared.release_mutex(move state) }
+
+    let client = Client.new(Config.new("https://k8s.local"))
+    let pods = Api.namespaced<kube.core.v1.Pod>(client, "default")
+
+    provide { MockKubeServer(state) } {
+        let lp = LogParams.default()
+            .with_container("app")
+            .with_tail_lines(100)
+        let text = pods.logs("web-0", lp)?
+        assert text == "line-a\nline-b\n"
+
+        let sp = LogParams {
+            container: .Some("app"),
+            follow: true,
+            timestamps: true,
+            previous: true,
+        }
+        let stream = pods.log_stream("web-0", sp)?
+        defer { let _ = try LogStream.close(move stream) }
+
+        assert stream.next_line()? == .Some("2026-12-23T10:00:00Z hello world")
+        assert stream.next_line()? == .Some("second line")
+        assert stream.next_line()? == .Some("last-no-newline")
+        assert stream.next_line()?.is_none()
+    }
+
+    state.with_mutex { st =>
+        assert st.recorded.len() == 2
+        assert st.recorded[0].url == "https://k8s.local/api/v1/namespaces/default/pods/web-0/log?container=app&tailLines=100"
+        assert st.recorded[1].url.contains("/pods/web-0/log?")
+        assert st.recorded[1].url.contains("follow=true")
+        assert st.recorded[1].url.contains("previous=true")
+        assert st.recorded[1].url.contains("timestamps=true")
+        assert !st.streams[1].alive
+    }
+}
+
+test "Api.get_scale, Api.patch_scale, Api.delete_collection, and Client.can_i" {
+    let scale_json = "{\"apiVersion\":\"autoscaling/v1\",\"kind\":\"Scale\",\"metadata\":{\"name\":\"api\",\"namespace\":\"prod\"},\"spec\":{\"replicas\":3},\"status\":{\"replicas\":3,\"selector\":\"app=api\"}}"
+    let scale_5_json = "{\"apiVersion\":\"autoscaling/v1\",\"kind\":\"Scale\",\"metadata\":{\"name\":\"api\",\"namespace\":\"prod\"},\"spec\":{\"replicas\":5},\"status\":{\"replicas\":3}}"
+    let del_status_json = "{\"apiVersion\":\"v1\",\"kind\":\"Status\",\"status\":\"Success\",\"code\":200}"
+    let ssar_allow = "{\"apiVersion\":\"authorization.k8s.io/v1\",\"kind\":\"SelfSubjectAccessReview\",\"spec\":{},\"status\":{\"allowed\":true}}"
+    let ssar_deny = "{\"apiVersion\":\"authorization.k8s.io/v1\",\"kind\":\"SelfSubjectAccessReview\",\"spec\":{},\"status\":{\"allowed\":false,\"reason\":\"forbidden\"}}"
+
+    let state = make_mock_state([
+        MockResponse { status: 200, chunks: [scale_json] },
+        MockResponse { status: 200, chunks: [scale_5_json] },
+        MockResponse { status: 200, chunks: [del_status_json] },
+        MockResponse { status: 201, chunks: [ssar_allow] },
+        MockResponse { status: 201, chunks: [ssar_deny] },
+    ])
+    defer { std.sync.Shared.release_mutex(move state) }
+
+    let client = Client.new(Config.new("https://k8s.local"))
+    let deps = Api.namespaced<kube.apps.v1.Deployment>(client, "prod")
+
+    provide { MockKubeServer(state) } {
+        let sc = deps.get_scale("api")?
+        let .Some(spec) = sc.spec else { assert false; return }
+        assert spec.replicas == .Some(3)
+
+        let scaled = deps.patch_scale(
+            "api",
+            PatchParams.default(),
+            Patch.Merge { body: "{\"spec\":{\"replicas\":5}}" },
+        )?
+        let .Some(spec2) = scaled.spec else { assert false; return }
+        assert spec2.replicas == .Some(5)
+
+        let del = deps.delete_collection(
+            DeleteParams { dry_run: true },
+            ListParams.default().labels("app=old"),
+        )?
+        match del {
+            DeleteResult.Status { status } => assert status.is_success(),
+            DeleteResult.Object { .. } => assert false,
+        }
+
+        let allowed = client.can_i(ResourceAttributes {
+            r#namespace: .Some("prod"),
+            verb: .Some("delete"),
+            group: .Some("apps"),
+            resource: .Some("deployments"),
+        })?
+        assert allowed
+
+        let denied = client.can_i(ResourceAttributes {
+            verb: .Some("delete"),
+            resource: .Some("nodes"),
+        })?
+        assert !denied
+    }
+
+    state.with_mutex { st =>
+        assert st.recorded.len() == 5
+        assert st.recorded[0].url == "https://k8s.local/apis/apps/v1/namespaces/prod/deployments/api/scale"
+        assert st.recorded[1].method == http.Method.Patch
+        assert st.recorded[2].method == http.Method.Delete
+        assert st.recorded[2].url == "https://k8s.local/apis/apps/v1/namespaces/prod/deployments?dryRun=All&labelSelector=app%3Dold"
+        assert st.recorded[3].url == "https://k8s.local/apis/authorization.k8s.io/v1/selfsubjectaccessreviews"
+    }
+}
+
+test "Extended core, apps, batch, and networking resource types round-trip JSON and URLs" {
+    let ev = kube.core.v1.Event {
+        metadata: ObjectMeta.namespaced("ev-1", "default"),
+        involved_object: kube.core.v1.ObjectReference {
+            kind: .Some("Pod"),
+            name: .Some("web-0"),
+            uid: .Some("pod-uid-1"),
+        },
+        reason: .Some("BackOff"),
+        message: .Some("Back-off restarting failed container"),
+        r#type: .Some("Warning"),
+        count: .Some(4),
+    }
+    let ev_rt = std.json.decode<kube.core.v1.Event>(std.json.encode(ev))?
+    assert ev_rt == ev
+    assert kube.core.v1.Event.api_resource().url_path(.Some("default")) == "/api/v1/namespaces/default/events"
+
+    let node = kube.core.v1.Node {
+        metadata: ObjectMeta.named("worker-1"),
+        spec: .Some(kube.core.v1.NodeSpec { unschedulable: .Some(false) }),
+        status: .Some(kube.core.v1.NodeStatus {
+            conditions: [kube.core.v1.NodeCondition { r#type: "Ready", status: "True" }],
+            addresses: [kube.core.v1.NodeAddress { r#type: "InternalIP", address: "10.0.0.5" }],
+        }),
+    }
+    assert std.json.decode<kube.core.v1.Node>(std.json.encode(node))? == node
+    assert kube.core.v1.Node.api_resource().scope == Scope.Cluster
+
+    let job = kube.batch.v1.Job {
+        metadata: ObjectMeta.namespaced("migrate-db", "prod"),
+        spec: .Some(kube.batch.v1.JobSpec { completions: .Some(1), backoff_limit: .Some(3) }),
+        status: .Some(kube.batch.v1.JobStatus { succeeded: .Some(1) }),
+    }
+    assert std.json.decode<kube.batch.v1.Job>(std.json.encode(job))? == job
+    assert kube.batch.v1.Job.api_resource().url_path(.Some("prod")) == "/apis/batch/v1/namespaces/prod/jobs"
+
+    let cj = kube.batch.v1.CronJob {
+        metadata: ObjectMeta.namespaced("nightly", "prod"),
+        spec: .Some(kube.batch.v1.CronJobSpec { schedule: "0 2 * * *" }),
+    }
+    assert std.json.decode<kube.batch.v1.CronJob>(std.json.encode(cj))? == cj
+    assert kube.batch.v1.CronJob.api_resource().api_version == "batch/v1"
+
+    let ing = kube.networking.v1.Ingress {
+        metadata: ObjectMeta.namespaced("web-ing", "prod"),
+        spec: .Some(kube.networking.v1.IngressSpec {
+            ingress_class_name: .Some("nginx"),
+            rules: [
+                kube.networking.v1.IngressRule {
+                    host: .Some("app.example.com"),
+                    http: .Some(kube.networking.v1.HttpIngressRuleValue {
+                        paths: [
+                            kube.networking.v1.HttpIngressPath {
+                                path: .Some("/"),
+                                path_type: "Prefix",
+                                backend: kube.networking.v1.IngressBackend {
+                                    service: .Some(kube.networking.v1.IngressServiceBackend {
+                                        name: "web-svc",
+                                        port: .Some(kube.networking.v1.ServiceBackendPort { number: .Some(80) }),
+                                    }),
+                                },
+                            }
+                        ],
+                    }),
+                }
+            ],
+        }),
+    }
+    assert std.json.decode<kube.networking.v1.Ingress>(std.json.encode(ing))? == ing
+    assert kube.networking.v1.Ingress.api_resource().url_path(.Some("prod")) == "/apis/networking.k8s.io/v1/namespaces/prod/ingresses"
+
+    assert kube.apps.v1.ReplicaSet.api_resource().plural == "replicasets"
+    assert kube.apps.v1.StatefulSet.api_resource().plural == "statefulsets"
+    assert kube.apps.v1.DaemonSet.api_resource().plural == "daemonsets"
+    assert kube.core.v1.PersistentVolume.api_resource().scope == Scope.Cluster
+    assert kube.core.v1.PersistentVolumeClaim.api_resource().plural == "persistentvolumeclaims"
+    assert kube.core.v1.ServiceAccount.api_resource().plural == "serviceaccounts"
+}

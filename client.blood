@@ -1,0 +1,415 @@
+namespace kube
+
+/// Kubernetes API client backed by Blood's `http.Client` service.
+@derive(std.Eq, std.Show)
+pub struct Client {
+    priv config: Config,
+}
+
+/// Creates a `Client` from an explicit `Config`.
+pub fn Client.new(config: Config) -> Client {
+    Client { config: config.clone() }
+}
+
+/// Infers cluster configuration (`Config.infer()`) and returns a ready `Client`.
+pub fn Client.try_default() -> Client needs { std.sys.Env, std.sys.Fs } fails { Error } {
+    let cfg = Config.infer()?
+    Client { config: cfg }
+}
+
+/// Returns a borrowed view of the client's `Config`.
+pub fn Client.config(c: Client) -> view Config from { c } {
+    c.config
+}
+
+/// Returns the client's default namespace (from kubeconfig context or in-cluster SA).
+pub fn Client.default_namespace(c: Client) -> str {
+    c.config.default_namespace.clone()
+}
+
+/// Returns whether this client is in read-only mode.
+pub fn Client.is_read_only(c: Client) -> bool {
+    c.config.read_only
+}
+
+priv fn is_mutating_method(m: http.Method) -> bool {
+    match m {
+        http.Method.Post => true,
+        http.Method.Put => true,
+        http.Method.Patch => true,
+        http.Method.Delete => true,
+        _ => false,
+    }
+}
+
+priv fn set_header(
+    move req: http.ClientRequest,
+    name: str,
+    value: str,
+) -> http.ClientRequest fails { Error } {
+    let res = try req.with_header(name, value)
+    match res {
+        .Ok(r) => r,
+        .Err(_) => fail Error.InvalidRequest { detail: "invalid HTTP header '$name'" },
+    }
+}
+
+priv fn add_header(
+    move req: http.ClientRequest,
+    name: str,
+    value: str,
+) -> http.ClientRequest fails { Error } {
+    let res = try req.with_added_header(name, value)
+    match res {
+        .Ok(r) => r,
+        .Err(_) => fail Error.InvalidRequest { detail: "invalid HTTP header '$name'" },
+    }
+}
+
+/// Builds an authenticated `http.ClientRequest` targeting `path` and optional `query`.
+pub fn Client.build_request(
+    c: Client,
+    method: http.Method,
+    path: str,
+    query: str,
+    body: Option<str>,
+    content_type: Option<str>,
+) -> http.ClientRequest fails { Error } {
+    if c.config.read_only && is_mutating_method(method) {
+        fail Error.ReadOnly {
+            method: http.method_name(method),
+            path: path.clone(),
+        }
+    }
+
+    let url = if query.is_empty() {
+        "${c.config.cluster_url}$path"
+    } else {
+        "${c.config.cluster_url}$path?$query"
+    }
+
+    let req = http.ClientRequest.new(method, url)
+    req = req.with_timeout(http.ClientTimeout {
+        connect_ms: c.config.connect_timeout_ms,
+        headers_ms: c.config.timeout_ms,
+        total_ms: c.config.timeout_ms,
+        idle_ms: c.config.timeout_ms,
+    })
+    req = set_header(move req, "Accept", "application/json")?
+    if !c.config.user_agent.is_empty() {
+        req = set_header(move req, "User-Agent", c.config.user_agent)?
+    }
+
+    match c.config.auth {
+        AuthInfo.None => {}
+        AuthInfo.Bearer { token } => {
+            let res = try req.with_bearer(token)
+            req = match res {
+                .Ok(r) => r,
+                .Err(_) => fail Error.InvalidRequest { detail: "invalid bearer token header" },
+            }
+        }
+        AuthInfo.Basic { username, password } => {
+            let raw = std.bytes.of_str("$username:$password")
+            let encoded = std.enc.base64_str(raw.view_of(), std.enc.Base64.Standard)
+            req = set_header(move req, "Authorization", "Basic $encoded")?
+        }
+    }
+
+    if c.config.impersonation is .Some(imp) {
+        if imp.user is .Some(u) {
+            req = set_header(move req, "Impersonate-User", u)?
+        }
+        if imp.uid is .Some(uid) {
+            req = set_header(move req, "Impersonate-Uid", uid)?
+        }
+        for grp in imp.groups {
+            req = add_header(move req, "Impersonate-Group", grp)?
+        }
+        let extra_keys = imp.extra.keys_view()
+        for i in 0u64..extra_keys.len {
+            let k = extra_keys[i]
+            if imp.extra.get_view(k) is .Some(vals) {
+                let header_name = "Impersonate-Extra-$k"
+                for j in 0u64..vals.len() {
+                    req = add_header(move req, header_name, vals[j])?
+                }
+            }
+        }
+    }
+
+    if content_type is .Some(ct) {
+        req = set_header(move req, "Content-Type", ct)?
+    }
+
+    if body is .Some(b) {
+        req = req.with_bytes_body(move std.bytes.of_str(b))
+    }
+
+    req
+}
+
+priv fn decode_status_error(status_code: u16, body_bytes: [u8]) -> Error {
+    let body_text = std.text.from_utf8_slice(body_bytes) ?? ""
+    let parsed = try std.json.decode<Status>(body_text)
+    if parsed is .Ok(st) {
+        let is_k8s_status = (if st.kind is .Some(k) { k == "Status" } else { false })
+            || (if st.status is .Some(s) { s == "Failure" } else { false })
+            || st.reason.is_some()
+        if is_k8s_status {
+            let with_code = if st.code.is_none() {
+                Status { code: .Some(status_code), ..st }
+            } else {
+                st
+            }
+            return Error.Api { status: with_code }
+        }
+    }
+    Error.Http { status: status_code, body: body_text }
+}
+
+/// Sends a prepared `http.ClientRequest` and maps non-2xx responses to `Error.Api` or `Error.Http`.
+pub fn Client.execute(
+    c: Client,
+    req: http.ClientRequest,
+) -> http.ClientResponse needs { http.Client } fails { Error } {
+    let _ = c
+    let res = try http.Client.execute(req)
+    let resp = match res {
+        .Ok(r) => r,
+        .Err(err) => fail Error.from_http(err),
+    }
+    if resp.status >= 200 && resp.status < 300 {
+        return resp
+    }
+    fail decode_status_error(resp.status, resp.body.view_of())
+}
+
+/// Sends a request and decodes the 2xx JSON response body into `T`.
+pub fn Client.request_json<T: std.Json>(
+    c: Client,
+    req: http.ClientRequest,
+) -> T needs { http.Client } fails { Error } {
+    let resp = c.execute(req)?
+    let res = try std.json.decode_bytes<T>(resp.body.view_of())
+    match res {
+        .Ok(v) => v,
+        .Err(err) => fail Error.from_json(err),
+    }
+}
+
+/// Opens a streaming HTTP response (used by `Api.watch` and log streams).
+///
+/// Automatically disables the total request timeout (`total_ms: 0`) so long-lived
+/// watch streams are not prematurely aborted.
+pub fn Client.open_stream(
+    c: Client,
+    req: http.ClientRequest,
+) -> http.OpenedResponse needs { http.Client } fails { Error } {
+    let stream_req = req.clone().with_timeout(http.ClientTimeout {
+        connect_ms: c.config.connect_timeout_ms,
+        headers_ms: c.config.timeout_ms,
+        total_ms: 0,
+        idle_ms: c.config.watch_idle_timeout_ms,
+    })
+    let res = try http.Client.open(stream_req)
+    let opened = match res {
+        .Ok(o) => o,
+        .Err(err) => fail Error.from_http(err),
+    }
+    if opened.status >= 200 && opened.status < 300 {
+        return opened
+    }
+    let (status, _, handle) = opened.into_parts()
+    let body = std.bytes.Bytes.new()
+    loop (done: bool = false) {
+        if done {
+            break
+        }
+        let chunk_res = try http.Client.read_body(mut handle, 65536)
+        match chunk_res {
+            .Ok(chunk) => {
+                if !chunk.data.is_empty() {
+                    body.push_bytes(chunk.data.view_of())
+                }
+                continue(chunk.done)
+            }
+            .Err(_) => break,
+        }
+    }
+    http.BodyHandle.close_quiet(move handle)
+    fail decode_status_error(status, body.view_of())
+}
+
+/// Linear streaming handle over a Kubernetes NDJSON watch response.
+///
+/// Must be consumed via `WatchStream.close(move stream)` when finished.
+pub linear struct WatchStream<K> {
+    priv handle: http.BodyHandle,
+    priv buf: std.bytes.Bytes,
+    priv pending: Vec<WatchEvent<K>>,
+    priv eof: bool,
+}
+
+pub fn WatchStream.from_handle<K>(move handle: http.BodyHandle) -> WatchStream<K> {
+    WatchStream {
+        handle,
+        buf: std.bytes.Bytes.new(),
+        pending: [],
+        eof: false,
+    }
+}
+
+priv fn parse_watch_event_line<K: std.Json>(line: [u8]) -> WatchEvent<K> fails { Error } {
+    let cur = std.json.Cursor.new(line)
+    let typ_res = try { cur.field("type")?.as_str()? }
+    let typ = match typ_res {
+        .Ok(s) => s,
+        .Err(err) => fail Error.from_json(err),
+    }
+    let obj_res = try cur.field("object")
+    let obj_cur = match obj_res {
+        .Ok(c) => c,
+        .Err(err) => fail Error.from_json(err),
+    }
+
+    if typ == "ADDED" {
+        let dec = try obj_cur.decode<K>()
+        let obj = match dec {
+            .Ok(v) => v,
+            .Err(err) => fail Error.from_json(err),
+        }
+        return WatchEvent.Added { object: obj }
+    }
+    if typ == "MODIFIED" {
+        let dec = try obj_cur.decode<K>()
+        let obj = match dec {
+            .Ok(v) => v,
+            .Err(err) => fail Error.from_json(err),
+        }
+        return WatchEvent.Modified { object: obj }
+    }
+    if typ == "DELETED" {
+        let dec = try obj_cur.decode<K>()
+        let obj = match dec {
+            .Ok(v) => v,
+            .Err(err) => fail Error.from_json(err),
+        }
+        return WatchEvent.Deleted { object: obj }
+    }
+    if typ == "BOOKMARK" {
+        let rv_res = try {
+            let meta_cur = obj_cur.field("metadata")?
+            meta_cur.field("resourceVersion")?.as_str()?
+        }
+        let rv = match rv_res {
+            .Ok(v) => v,
+            .Err(err) => fail Error.from_json(err),
+        }
+        return WatchEvent.Bookmark { resource_version: rv }
+    }
+    if typ == "ERROR" {
+        let dec = try obj_cur.decode<Status>()
+        let st = match dec {
+            .Ok(v) => v,
+            .Err(err) => fail Error.from_json(err),
+        }
+        return WatchEvent.Error { status: st }
+    }
+
+    fail Error.Json { detail: "unknown watch event type '$typ'" }
+}
+
+priv fn drain_buffered_lines<K: std.Json>(
+    mut buf: std.bytes.Bytes,
+    mut pending: Vec<WatchEvent<K>>,
+    flush_final: bool,
+) fails { Error } {
+    let raw = buf.view_of()
+    let len = raw.len
+    let start: u64 = 0
+    let newly_parsed: Vec<WatchEvent<K>> = []
+
+    for i in 0u64..len {
+        if raw[i] == 0x0A {
+            let end = if i > start && raw[i - 1] == 0x0D { i - 1 } else { i }
+            if end > start {
+                newly_parsed.push(move parse_watch_event_line<K>(raw[start..end])?)
+            }
+            start = i + 1
+        }
+    }
+
+    if flush_final && start < len {
+        let end = if raw[len - 1] == 0x0D { len - 1 } else { len }
+        if end > start {
+            newly_parsed.push(move parse_watch_event_line<K>(raw[start..end])?)
+        }
+        start = len
+    }
+
+    if start > 0 {
+        let remaining = std.bytes.Bytes.with_capacity(len - start)
+        if start < len {
+            remaining.push_bytes(raw[start..len])
+        }
+        buf = remaining
+    }
+
+    if !newly_parsed.is_empty() {
+        // Store in reverse so WatchStream.next can pop in O(1) FIFO order.
+        newly_parsed.reverse()
+        // Move any existing pending items to stay ahead of newly parsed items.
+        if pending.is_empty() {
+            pending = newly_parsed
+        } else {
+            let combined: Vec<WatchEvent<K>> = []
+            combined.append_move(move newly_parsed)
+            combined.append_move(move pending)
+            pending = combined
+        }
+    }
+}
+
+/// Reads and parses the next `WatchEvent<K>` from the stream, or `.None` on clean EOF.
+pub fn WatchStream.next<K: std.Json>(
+    mut stream: WatchStream<K>,
+) -> Option<WatchEvent<K>> needs { http.Client } fails { Error } {
+    loop () {
+        if !stream.pending.is_empty() {
+            let ev = try {
+                stream.pending.pop()?
+            } catch {
+                NotFound { .. } => return .None
+            }
+            return .Some(ev)
+        }
+        if stream.eof {
+            return .None
+        }
+        let chunk_res = try http.Client.read_body(mut stream.handle, 65536)
+        let chunk = match chunk_res {
+            .Ok(c) => c,
+            .Err(err) => fail Error.from_http(err),
+        }
+        if !chunk.data.is_empty() {
+            stream.buf.push_bytes(chunk.data.view_of())
+        }
+        if chunk.done {
+            stream.eof = true
+        }
+        drain_buffered_lines<K>(mut stream.buf, mut stream.pending, stream.eof)?
+    }
+}
+
+/// Closes the underlying HTTP watch stream and releases its connection/slot.
+pub fn WatchStream.close<K>(
+    move stream: WatchStream<K>,
+) needs { http.Client } fails { Error } {
+    let WatchStream { handle, .. } = stream
+    let close_res = try http.Client.close_body(move handle)
+    match close_res {
+        .Ok(_) => {}
+        .Err(err) => fail Error.from_http(err),
+    }
+}

@@ -1,0 +1,324 @@
+namespace kube
+
+/// Kubernetes API server version info returned by `GET /version`.
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct ServerVersion {
+    @std.Json(omit_empty: true)
+    pub major: str = "",
+    @std.Json(omit_empty: true)
+    pub minor: str = "",
+    @std.Json(omit_empty: true)
+    pub git_version: str = "",
+    @std.Json(omit_empty: true)
+    pub git_commit: str = "",
+    @std.Json(omit_empty: true)
+    pub git_tree_state: str = "",
+    @std.Json(omit_empty: true)
+    pub build_date: str = "",
+    @std.Json(omit_empty: true)
+    pub go_version: str = "",
+    @std.Json(omit_empty: true)
+    pub compiler: str = "",
+    @std.Json(omit_empty: true)
+    pub platform: str = "",
+}
+
+/// Fetches the Kubernetes API server version from `GET /version`.
+pub fn Client.apiserver_version(
+    c: Client,
+) -> ServerVersion needs { http.Client } fails { Error } {
+    let req = c.build_request(http.Method.Get, "/version", "", .None, .None)?
+    c.request_json<ServerVersion>(req)?
+}
+
+// ============================================================================
+// Kubernetes Discovery Wire Types
+// ============================================================================
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+priv struct ApiVersionsWire {
+    @std.Json(omit_empty: true)
+    versions: Vec<str> = [],
+}
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+priv struct GroupVersionWire {
+    group_version: str = "",
+    version: str = "",
+}
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+priv struct ApiGroupWire {
+    name: str = "",
+    @std.Json(omit_empty: true)
+    versions: Vec<GroupVersionWire> = [],
+    @std.Json(omit_empty: true)
+    preferred_version: Option<GroupVersionWire> = .None,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+priv struct ApiGroupListWire {
+    @std.Json(omit_empty: true)
+    groups: Vec<ApiGroupWire> = [],
+}
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+priv struct ApiResourceWire {
+    name: str = "",
+    @std.Json(omit_empty: true)
+    singular_name: str = "",
+    namespaced: bool = false,
+    @std.Json(omit_empty: true)
+    group: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    version: Option<str> = .None,
+    kind: str = "",
+    @std.Json(omit_empty: true)
+    verbs: Vec<str> = [],
+    @std.Json(omit_empty: true)
+    short_names: Vec<str> = [],
+    @std.Json(omit_empty: true)
+    categories: Vec<str> = [],
+}
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+priv struct ApiResourceListWire {
+    @std.Json(omit_empty: true)
+    group_version: str = "",
+    @std.Json(omit_empty: true)
+    resources: Vec<ApiResourceWire> = [],
+}
+
+// ============================================================================
+// High-Level Discovery Index
+// ============================================================================
+
+/// A discovered Kubernetes API resource (built-in or CRD) with capabilities and subresources.
+@derive(std.Eq, std.Show)
+pub struct DiscoveredResource {
+    pub api_resource: ApiResource,
+    pub singular_name: str = "",
+    pub short_names: Vec<str> = [],
+    pub verbs: Vec<str> = [],
+    pub categories: Vec<str> = [],
+    pub subresources: Vec<str> = [],
+}
+
+pub fn DiscoveredResource.supports_verb(r: DiscoveredResource, verb: str) -> bool {
+    for i in 0u64..r.verbs.len() {
+        if r.verbs[i] == verb {
+            return true
+        }
+    }
+    false
+}
+
+pub fn DiscoveredResource.has_subresource(r: DiscoveredResource, sub: str) -> bool {
+    for i in 0u64..r.subresources.len() {
+        if r.subresources[i] == sub {
+            return true
+        }
+    }
+    false
+}
+
+/// One discovered API group (`""` for core, `"apps"`, `"example.com"`, etc.).
+@derive(std.Eq, std.Show)
+pub struct DiscoveredGroup {
+    pub name: str,
+    pub preferred_version: str,
+    pub versions: Vec<str> = [],
+    pub resources: Vec<DiscoveredResource> = [],
+}
+
+/// Cluster API discovery index, mirroring `kube::Discovery`.
+@derive(std.Eq, std.Show)
+pub struct Discovery {
+    pub groups: Vec<DiscoveredGroup> = [],
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b >= 0x41 && b <= 0x5A {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn parse_resource_list(
+    group: str,
+    version: str,
+    list: ApiResourceListWire,
+) -> Vec<DiscoveredResource> {
+    let out: Vec<DiscoveredResource> = []
+    let sub_map: Map<str, Vec<str>> = Map.new()
+
+    // First pass: collect top-level resources and group subresources (e.g. "pods/status").
+    for i in 0u64..list.resources.len() {
+        let r = list.resources[i]
+        let slash_res = try r.name.find("/")
+        if slash_res is .Ok(pos) {
+            let parent_view: view str = r.name[0..pos]
+            let sub_view: view str = r.name[(pos + 1)..r.name.len()]
+            let parent = parent_view.to_owned()
+            let sub = sub_view.to_owned()
+            if sub_map.get_cloned(parent) is .Some(existing) {
+                existing.push(move sub)
+                sub_map.insert(move parent, move existing)
+            } else {
+                sub_map.insert(move parent, [sub])
+            }
+        } else if !r.name.is_empty() && !r.kind.is_empty() {
+            let eff_group = if r.group is .Some(g) { g } else { group }
+            let eff_version = if r.version is .Some(v) { v } else { version }
+            let scope = if r.namespaced { Scope.Namespaced } else { Scope.Cluster }
+            let ar = ApiResource.new(eff_group, eff_version, r.kind, r.name, scope)
+            out.push(DiscoveredResource {
+                api_resource: ar,
+                singular_name: r.singular_name.clone(),
+                short_names: r.short_names.clone(),
+                verbs: r.verbs.clone(),
+                categories: r.categories.clone(),
+                subresources: [],
+            })
+        }
+    }
+
+    // Second pass: attach grouped subresources onto their parent resource.
+    for i in 0u64..out.len() {
+        let plural = out[i].api_resource.plural.clone()
+        if sub_map.get_cloned(plural) is .Some(subs) {
+            let item = out[i].clone()
+            out[i] = DiscoveredResource { subresources: subs, ..item }
+        }
+    }
+
+    out
+}
+
+/// Runs Kubernetes API discovery against `/api` and `/apis` for all groups (including CRDs).
+pub fn Discovery.run(
+    client: Client,
+) -> Discovery needs { http.Client } fails { Error } {
+    let groups: Vec<DiscoveredGroup> = []
+
+    // 1. Core API group ("/api")
+    let core_req = client.build_request(http.Method.Get, "/api", "", .None, .None)?
+    let core_versions = client.request_json<ApiVersionsWire>(core_req)?
+    if !core_versions.versions.is_empty() {
+        let pref = core_versions.versions[0].clone()
+        let res_req = client.build_request(http.Method.Get, "/api/$pref", "", .None, .None)?
+        let res_list = client.request_json<ApiResourceListWire>(res_req)?
+        let resources = parse_resource_list("", pref, res_list)
+        groups.push(DiscoveredGroup {
+            name: "",
+            preferred_version: pref,
+            versions: core_versions.versions,
+            resources,
+        })
+    }
+
+    // 2. Named API groups ("/apis")
+    let apis_req = client.build_request(http.Method.Get, "/apis", "", .None, .None)?
+    let api_groups = client.request_json<ApiGroupListWire>(apis_req)?
+    for i in 0u64..api_groups.groups.len() {
+        let g = api_groups.groups[i]
+        let versions: Vec<str> = Vec.with_capacity(g.versions.len())
+        for j in 0u64..g.versions.len() {
+            versions.push(move g.versions[j].version.clone())
+        }
+        let pref = if g.preferred_version is .Some(pv) {
+            pv.version.clone()
+        } else if !versions.is_empty() {
+            versions[0].clone()
+        } else {
+            ""
+        }
+        if !pref.is_empty() {
+            let path = "/apis/${g.name}/$pref"
+            let res_req = client.build_request(http.Method.Get, path, "", .None, .None)?
+            let res_list = client.request_json<ApiResourceListWire>(res_req)?
+            let resources = parse_resource_list(g.name, pref, res_list)
+            groups.push(DiscoveredGroup {
+                name: g.name.clone(),
+                preferred_version: pref,
+                versions,
+                resources,
+            })
+        }
+    }
+
+    Discovery { groups }
+}
+
+/// Returns all discovered top-level resources across all groups.
+pub fn Discovery.resources(d: Discovery) -> Vec<DiscoveredResource> {
+    let out: Vec<DiscoveredResource> = []
+    for i in 0u64..d.groups.len() {
+        let g = d.groups[i]
+        for j in 0u64..g.resources.len() {
+            out.push(move g.resources[j].clone())
+        }
+    }
+    out
+}
+
+/// Resolves a resource by short name (e.g. `"po"`, `"deploy"`), plural (`"pods"`),
+/// singular (`"pod"`), or kind (`"Pod"`), case-insensitively.
+pub fn Discovery.resolve(d: Discovery, query: str) -> Option<DiscoveredResource> {
+    let q = ascii_lower(query.trim())
+    if q.is_empty() {
+        return .None
+    }
+    for i in 0u64..d.groups.len() {
+        let g = d.groups[i]
+        for j in 0u64..g.resources.len() {
+            let r = g.resources[j]
+            if ascii_lower(r.api_resource.plural) == q
+                || ascii_lower(r.api_resource.kind) == q
+                || (!r.singular_name.is_empty() && ascii_lower(r.singular_name) == q)
+            {
+                return .Some(r.clone())
+            }
+            for k in 0u64..r.short_names.len() {
+                if ascii_lower(r.short_names[k]) == q {
+                    return .Some(r.clone())
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Resolves a resource by exact `(group, version, kind)`.
+pub fn Discovery.resolve_gvk(
+    d: Discovery,
+    group: str,
+    version: str,
+    kind: str,
+) -> Option<DiscoveredResource> {
+    for i in 0u64..d.groups.len() {
+        let g = d.groups[i]
+        if g.name == group {
+            for j in 0u64..g.resources.len() {
+                let r = g.resources[j]
+                if r.api_resource.version == version && r.api_resource.kind == kind {
+                    return .Some(r.clone())
+                }
+            }
+        }
+    }
+    .None
+}

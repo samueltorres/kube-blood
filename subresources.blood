@@ -1,0 +1,118 @@
+namespace kube
+
+// ============================================================================
+// Scale Subresource (autoscaling/v1)
+// ============================================================================
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct ScaleSpec {
+    @std.Json(omit_empty: true)
+    pub replicas: Option<i32> = .None,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct ScaleStatus {
+    pub replicas: i32 = 0,
+    @std.Json(omit_empty: true)
+    pub selector: Option<str> = .None,
+}
+
+/// Kubernetes `autoscaling/v1` `Scale` subresource for Deployments, StatefulSets, ReplicaSets, etc.
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct Scale {
+    @std.Json(omit_empty: true)
+    pub api_version: Option<str> = .Some("autoscaling/v1"),
+    @std.Json(omit_empty: true)
+    pub kind: Option<str> = .Some("Scale"),
+    pub metadata: ObjectMeta = ObjectMeta {},
+    @std.Json(omit_empty: true)
+    pub spec: Option<ScaleSpec> = .None,
+    @std.Json(omit_empty: true)
+    pub status: Option<ScaleStatus> = .None,
+}
+
+// ============================================================================
+// SelfSubjectAccessReview (authorization.k8s.io/v1)
+// ============================================================================
+
+/// Resource attributes checked by `Client.can_i` (`SelfSubjectAccessReview`).
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct ResourceAttributes {
+    @std.Json(rename: "namespace", omit_empty: true)
+    pub r#namespace: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub verb: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub group: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub version: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub resource: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub subresource: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub name: Option<str> = .None,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct SelfSubjectAccessReviewSpec {
+    @std.Json(omit_empty: true)
+    pub resource_attributes: Option<ResourceAttributes> = .None,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct SubjectAccessReviewStatus {
+    pub allowed: bool = false,
+    @std.Json(omit_empty: true)
+    pub denied: Option<bool> = .None,
+    @std.Json(omit_empty: true)
+    pub reason: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub evaluation_error: Option<str> = .None,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct SelfSubjectAccessReview {
+    @std.Json(omit_empty: true)
+    pub api_version: Option<str> = .Some("authorization.k8s.io/v1"),
+    @std.Json(omit_empty: true)
+    pub kind: Option<str> = .Some("SelfSubjectAccessReview"),
+    pub metadata: ObjectMeta = ObjectMeta {},
+    pub spec: SelfSubjectAccessReviewSpec = SelfSubjectAccessReviewSpec {},
+    @std.Json(omit_empty: true)
+    pub status: Option<SubjectAccessReviewStatus> = .None,
+}
+
+/// Checks whether the authenticated user is permitted to perform the action described by `attrs`
+/// (`POST /apis/authorization.k8s.io/v1/selfsubjectaccessreviews`).
+pub fn Client.can_i(
+    c: Client,
+    attrs: ResourceAttributes,
+) -> bool needs { http.Client } fails { Error } {
+    let review = SelfSubjectAccessReview {
+        spec: SelfSubjectAccessReviewSpec {
+            resource_attributes: .Some(attrs.clone()),
+        },
+    }
+    let body = std.json.encode(review)
+    let req = c.build_request(
+        http.Method.Post,
+        "/apis/authorization.k8s.io/v1/selfsubjectaccessreviews",
+        "",
+        .Some(body),
+        .Some("application/json"),
+    )?
+    let resp = c.request_json<SelfSubjectAccessReview>(req)?
+    if resp.status is .Some(st) {
+        st.allowed
+    } else {
+        false
+    }
+}

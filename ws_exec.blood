@@ -1,0 +1,424 @@
+namespace kube
+
+/// Kubernetes 1.30+ WebSocket subprotocol for `exec` and `attach` (supports v5 CLOSE channel).
+pub const K8S_EXEC_SUBPROTOCOL: str = "v5.channel.k8s.io"
+/// Kubernetes 1.30+ WebSocket subprotocol for `portforward`.
+pub const K8S_PORTFORWARD_SUBPROTOCOL: str = "v4.channel.k8s.io"
+
+pub const CHANNEL_STDIN: u8 = 0
+pub const CHANNEL_STDOUT: u8 = 1
+pub const CHANNEL_STDERR: u8 = 2
+pub const CHANNEL_ERROR: u8 = 3
+pub const CHANNEL_RESIZE: u8 = 4
+pub const CHANNEL_CLOSE: u8 = 255
+
+/// Parameters for `Api.exec` (`/pods/<name>/exec`).
+@derive(std.Eq, std.Show)
+pub struct ExecParams {
+    pub container: Option<str> = .None,
+    pub command: Vec<str> = [],
+    pub stdin: bool = false,
+    pub stdout: bool = true,
+    pub stderr: bool = true,
+    pub tty: bool = false,
+}
+
+pub fn ExecParams.default() -> ExecParams {
+    ExecParams {}
+}
+
+pub fn ExecParams.to_query(p: ExecParams) -> str {
+    let q: str = ""
+    if p.container is .Some(c) {
+        append_query_param(mut q, "container", c)
+    }
+    for i in 0u64..p.command.len() {
+        append_query_param(mut q, "command", p.command[i])
+    }
+    if p.stdin {
+        append_query_param(mut q, "stdin", "true")
+    }
+    if p.stdout {
+        append_query_param(mut q, "stdout", "true")
+    }
+    if p.stderr {
+        append_query_param(mut q, "stderr", "true")
+    }
+    if p.tty {
+        append_query_param(mut q, "tty", "true")
+    }
+    q
+}
+
+/// Parameters for `Api.portforward` (`/pods/<name>/portforward`).
+@derive(std.Eq, std.Show)
+pub struct PortForwardParams {
+    pub ports: Vec<u16> = [],
+}
+
+pub fn PortForwardParams.to_query(p: PortForwardParams) -> str {
+    let q: str = ""
+    for i in 0u64..p.ports.len() {
+        append_query_param(mut q, "ports", "${p.ports[i]}")
+    }
+    q
+}
+
+/// Converts an `http://` or `https://` cluster URL + path + query into a `ws://` / `wss://` URL.
+pub fn ws_url_for(cluster_url: str, path: str, query: str) -> str {
+    let base = if cluster_url.starts_with("https://") {
+        let rest: view str = cluster_url[8..cluster_url.len()]
+        "wss://$rest"
+    } else if cluster_url.starts_with("http://") {
+        let rest: view str = cluster_url[7..cluster_url.len()]
+        "ws://$rest"
+    } else {
+        cluster_url.clone()
+    }
+    if query.is_empty() {
+        "$base$path"
+    } else {
+        "$base$path?$query"
+    }
+}
+
+/// Decoded frame from a Kubernetes `v5.channel.k8s.io` exec/attach WebSocket stream.
+@derive(std.Eq, std.Show)
+pub enum ExecFrame {
+    Stdout { data: Vec<u8> },
+    Stderr { data: Vec<u8> },
+    Error { status: Status },
+    Unknown { channel: u8, data: Vec<u8> },
+}
+
+/// Prefixes `payload` with a 1-byte Kubernetes channel ID.
+pub fn encode_channel_frame(channel: u8, payload: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(1 + payload.len)
+    out.push_byte(channel)
+    if payload.len > 0 {
+        out.push_bytes(payload)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Encodes a Kubernetes terminal resize frame on channel 4 (`{"Width":w,"Height":h}`).
+pub fn encode_resize_frame(width: u16, height: u16) -> Vec<u8> {
+    let json = "{\"Width\":${width},\"Height\":${height}}"
+    let raw = std.bytes.of_str(json)
+    encode_channel_frame(CHANNEL_RESIZE, raw.view_of())
+}
+
+/// Encodes a v5 half-close frame closing stdin (channel 255 + target channel 0).
+pub fn encode_close_stdin_frame() -> Vec<u8> {
+    [CHANNEL_CLOSE, CHANNEL_STDIN]
+}
+
+/// Decodes a binary WebSocket message from a Kubernetes exec/attach session.
+pub fn decode_exec_frame(frame: [u8]) -> ExecFrame fails { Error } {
+    if frame.len == 0 {
+        fail Error.Transport { detail: "empty Kubernetes WebSocket channel frame" }
+    }
+    let ch = frame[0]
+    let payload = std.bytes.Bytes.with_capacity(frame.len - 1)
+    if frame.len > 1 {
+        payload.push_bytes(frame[1..frame.len])
+    }
+    let bytes = std.bytes.Bytes.into_vec(move payload)
+
+    if ch == CHANNEL_STDOUT {
+        return ExecFrame.Stdout { data: bytes }
+    }
+    if ch == CHANNEL_STDERR {
+        return ExecFrame.Stderr { data: bytes }
+    }
+    if ch == CHANNEL_ERROR {
+        let dec = try std.json.decode_bytes<Status>(bytes.view_of())
+        let status = match dec {
+            .Ok(st) => st,
+            .Err(err) => fail Error.from_json(err),
+        }
+        return ExecFrame.Error { status }
+    }
+    ExecFrame.Unknown { channel: ch, data: bytes }
+}
+
+/// Decodes a binary WebSocket message from a Kubernetes port-forward session into `(channel, payload)`.
+pub fn decode_portforward_frame(frame: [u8]) -> (u8, Vec<u8>) fails { Error } {
+    if frame.len == 0 {
+        fail Error.Transport { detail: "empty Kubernetes portforward frame" }
+    }
+    let ch = frame[0]
+    let payload = std.bytes.Bytes.with_capacity(frame.len - 1)
+    if frame.len > 1 {
+        payload.push_bytes(frame[1..frame.len])
+    }
+    (ch, std.bytes.Bytes.into_vec(move payload))
+}
+
+priv fn build_ws_auth_headers(c: Client) -> Vec<(str, str)> {
+    let headers: Vec<(str, str)> = []
+    if !c.config.user_agent.is_empty() {
+        headers.push(("User-Agent", c.config.user_agent.clone()))
+    }
+    match c.config.auth {
+        AuthInfo.None => {}
+        AuthInfo.Bearer { token } => {
+            headers.push(("Authorization", "Bearer $token"))
+        }
+        AuthInfo.Basic { username, password } => {
+            let raw = std.bytes.of_str("$username:$password")
+            let encoded = std.enc.base64_str(raw.view_of(), std.enc.Base64.Standard)
+            headers.push(("Authorization", "Basic $encoded"))
+        }
+    }
+    if c.config.impersonation is .Some(imp) {
+        if imp.user is .Some(u) {
+            headers.push(("Impersonate-User", u.clone()))
+        }
+        if imp.uid is .Some(uid) {
+            headers.push(("Impersonate-Uid", uid.clone()))
+        }
+        for i in 0u64..imp.groups.len() {
+            headers.push(("Impersonate-Group", imp.groups[i].clone()))
+        }
+    }
+    headers
+}
+
+priv fn dial_k8s_ws(
+    c: Client,
+    url: str,
+    protocol: str,
+    dial_cfg: http.WsDialConfig,
+) -> http.WsConn needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    http.HostLookup,
+} fails { Error } {
+    let headers = build_ws_auth_headers(c)
+    if c.config.tls.ca_pem is .Some(pem) {
+        let store_res = try tls.TrustStore.from_pem(pem.view_of())
+        let roots = match store_res {
+            .Ok(ts) => ts,
+            .Err(_) => fail Error.Config { detail: "invalid CA PEM in Config.tls.ca_pem" },
+        }
+        let conn_res = try http.WsConn.connect_with_roots(
+            url,
+            headers.view_of(),
+            .Some(protocol.clone()),
+            dial_cfg,
+            roots,
+        )
+        return match conn_res {
+            .Ok(conn) => conn,
+            .Err(err) => fail Error.Transport { detail: std.text.show(err) },
+        }
+    }
+
+    let conn_res = try http.WsConn.connect(
+        url,
+        headers.view_of(),
+        .Some(protocol.clone()),
+        dial_cfg,
+    )
+    match conn_res {
+        .Ok(conn) => conn,
+        .Err(err) => fail Error.Transport { detail: std.text.show(err) },
+    }
+}
+
+/// Active Kubernetes WebSocket `exec` session (`v5.channel.k8s.io`).
+///
+/// Linear: call `ExecSession.close(move session, timeout_ms)` when done.
+pub linear struct ExecSession {
+    priv conn: http.WsConn,
+}
+
+/// Opens a Kubernetes WebSocket `exec` session against `/pods/<name>/exec`.
+pub fn Api.exec<K>(
+    api: Api<K>,
+    name: str,
+    params: ExecParams,
+    dial_cfg: http.WsDialConfig = http.WsDialConfig {},
+) -> ExecSession needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    http.HostLookup,
+} fails { Error } {
+    if api.client.is_read_only() {
+        fail Error.ReadOnly { method: "EXEC", path: name.clone() }
+    }
+    if name.is_empty() {
+        fail Error.InvalidRequest { detail: "pod name must not be empty" }
+    }
+    let path = "${api.resource.item_url_path(api.r#namespace, name)}/exec"
+    let url = ws_url_for(api.client.config().cluster_url, path, params.to_query())
+    let conn = dial_k8s_ws(api.client, url, K8S_EXEC_SUBPROTOCOL, dial_cfg)?
+    ExecSession { conn }
+}
+
+/// Sends bytes to container stdin (channel 0).
+pub fn ExecSession.send_stdin(
+    mut s: ExecSession,
+    data: [u8],
+    deadline: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let frame = encode_channel_frame(CHANNEL_STDIN, data)
+    let res = try s.conn.send_binary(frame.view_of(), deadline)
+    match res {
+        .Ok(_) => {}
+        .Err(err) => fail Error.Transport { detail: std.text.show(err) },
+    }
+}
+
+/// Half-closes container stdin using the v5 CLOSE channel (`[255, 0]`).
+pub fn ExecSession.close_stdin(
+    mut s: ExecSession,
+    deadline: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let frame = encode_close_stdin_frame()
+    let res = try s.conn.send_binary(frame.view_of(), deadline)
+    match res {
+        .Ok(_) => {}
+        .Err(err) => fail Error.Transport { detail: std.text.show(err) },
+    }
+}
+
+/// Sends a terminal resize event (channel 4) for TTY exec sessions.
+pub fn ExecSession.resize(
+    mut s: ExecSession,
+    width: u16,
+    height: u16,
+    deadline: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let frame = encode_resize_frame(width, height)
+    let res = try s.conn.send_binary(frame.view_of(), deadline)
+    match res {
+        .Ok(_) => {}
+        .Err(err) => fail Error.Transport { detail: std.text.show(err) },
+    }
+}
+
+/// Reads the next `ExecFrame` (`Stdout`, `Stderr`, `Error`), or `.None` on close/EOF.
+pub fn ExecSession.next_frame(
+    mut s: ExecSession,
+    deadline: u64,
+) -> Option<ExecFrame> needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+} fails { Error } {
+    loop () {
+        let ev_res = try s.conn.next_event(deadline)
+        let ev_opt = match ev_res {
+            .Ok(o) => o,
+            .Err(err) => fail Error.Transport { detail: std.text.show(err) },
+        }
+        let .Some(ev) = ev_opt else { return .None }
+        match ev {
+            http.WsEvent.Message(http.WsMessage.Binary(bytes)) => {
+                return .Some(decode_exec_frame(bytes.view_of())?)
+            }
+            http.WsEvent.Closed(_) => return .None,
+            _ => {}
+        }
+    }
+}
+
+/// Closes the WebSocket exec session cleanly.
+pub fn ExecSession.close(
+    move s: ExecSession,
+    timeout_ms: u64 = 2000,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let ExecSession { conn } = s
+    conn.close(http.WsClose.normal(), timeout_ms)
+}
+
+/// Active Kubernetes WebSocket `portforward` session (`v4.channel.k8s.io`).
+///
+/// Linear: call `PortForwardSession.close(move session, timeout_ms)` when done.
+pub linear struct PortForwardSession {
+    priv conn: http.WsConn,
+}
+
+/// Opens a Kubernetes WebSocket `portforward` session against `/pods/<name>/portforward`.
+pub fn Api.portforward<K>(
+    api: Api<K>,
+    name: str,
+    params: PortForwardParams,
+    dial_cfg: http.WsDialConfig = http.WsDialConfig {},
+) -> PortForwardSession needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    http.HostLookup,
+} fails { Error } {
+    if name.is_empty() || params.ports.is_empty() {
+        fail Error.InvalidRequest { detail: "pod name and at least one port are required" }
+    }
+    let path = "${api.resource.item_url_path(api.r#namespace, name)}/portforward"
+    let url = ws_url_for(api.client.config().cluster_url, path, params.to_query())
+    let conn = dial_k8s_ws(api.client, url, K8S_PORTFORWARD_SUBPROTOCOL, dial_cfg)?
+    PortForwardSession { conn }
+}
+
+/// Sends bytes on port-forward data channel `port_index * 2`.
+pub fn PortForwardSession.send_data(
+    mut s: PortForwardSession,
+    port_index: u8,
+    data: [u8],
+    deadline: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let ch = port_index * 2
+    let frame = encode_channel_frame(ch, data)
+    let res = try s.conn.send_binary(frame.view_of(), deadline)
+    match res {
+        .Ok(_) => {}
+        .Err(err) => fail Error.Transport { detail: std.text.show(err) },
+    }
+}
+
+/// Reads the next `(channel, payload)` frame from the port-forward stream, or `.None` on close.
+pub fn PortForwardSession.next_chunk(
+    mut s: PortForwardSession,
+    deadline: u64,
+) -> Option<(u8, Vec<u8>)> needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+} fails { Error } {
+    loop () {
+        let ev_res = try s.conn.next_event(deadline)
+        let ev_opt = match ev_res {
+            .Ok(o) => o,
+            .Err(err) => fail Error.Transport { detail: std.text.show(err) },
+        }
+        let .Some(ev) = ev_opt else { return .None }
+        match ev {
+            http.WsEvent.Message(http.WsMessage.Binary(bytes)) => {
+                return .Some(decode_portforward_frame(bytes.view_of())?)
+            }
+            http.WsEvent.Closed(_) => return .None,
+            _ => {}
+        }
+    }
+}
+
+/// Closes the port-forward WebSocket session cleanly.
+pub fn PortForwardSession.close(
+    move s: PortForwardSession,
+    timeout_ms: u64 = 2000,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let PortForwardSession { conn } = s
+    conn.close(http.WsClose.normal(), timeout_ms)
+}

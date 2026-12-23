@@ -1,0 +1,425 @@
+namespace kube.runtime
+
+/// Canonical identity of a Kubernetes object inside a `Cache<K>` or `Store<K>`.
+@derive(std.Eq, std.Show)
+pub struct ObjectRef {
+    pub r#namespace: Option<str> = .None,
+    pub name: str,
+    pub uid: Option<str> = .None,
+}
+
+pub fn ObjectRef.named(name: str) -> ObjectRef {
+    ObjectRef { name: name.clone() }
+}
+
+pub fn ObjectRef.namespaced(ns: str, name: str) -> ObjectRef {
+    ObjectRef { r#namespace: .Some(ns.clone()), name: name.clone() }
+}
+
+pub fn ObjectRef.from_object<K: kube.HasObjectMeta>(obj: K) -> ObjectRef {
+    let m = obj.object_meta()
+    let name = if m.name is .Some(n) { n.clone() } else { "" }
+    let ns: Option<str> = if m.r#namespace is .Some(n) { .Some(n.clone()) } else { .None }
+    let uid: Option<str> = if m.uid is .Some(u) { .Some(u.clone()) } else { .None }
+    ObjectRef { r#namespace: ns, name, uid }
+}
+
+/// Returns the canonical lookup key (`"namespace/name"` or `"/name"`).
+pub fn ObjectRef.key(r: ObjectRef) -> str {
+    if r.r#namespace is .Some(ns) {
+        "$ns/${r.name}"
+    } else {
+        "/${r.name}"
+    }
+}
+
+priv fn make_key(ns: Option<str>, name: str) -> str {
+    if ns is .Some(n) {
+        "$n/$name"
+    } else {
+        "/$name"
+    }
+}
+
+/// High-level informer event emitted by `Watcher<K>`, mirroring `kube_runtime::watcher::Event`.
+@derive(std.Eq, std.Show)
+pub enum WatcherEvent<K> {
+    /// A full relist is starting; readers should continue seeing the previous snapshot until `InitDone`.
+    Init,
+    /// One object from the initial/relist page.
+    InitApply { object: K },
+    /// The full relist completed; staged objects should be swapped in atomically.
+    InitDone,
+    /// An object was added or modified on the watch stream.
+    Apply { object: K },
+    /// An object was deleted on the watch stream.
+    Delete { object: K },
+}
+
+// ============================================================================
+// Direct Typed In-Memory Cache<K> (zero-mutex, zero-clone views)
+// ============================================================================
+
+/// Single-owner typed informer cache with atomic relist swap and generation tracking.
+pub struct Cache<K> {
+    priv items: Map<str, K>,
+    priv staging: Map<str, K>,
+    priv in_init: bool,
+    priv gen: u64,
+    priv synced: bool,
+}
+
+pub fn Cache.new<K: std.Storable>() -> Cache<K> {
+    Cache {
+        items: Map.new(),
+        staging: Map.new(),
+        in_init: false,
+        gen: 0,
+        synced: false,
+    }
+}
+
+pub fn Cache.apply_event<K: kube.HasObjectMeta + std.Storable>(
+    mut c: Cache<K>,
+    move ev: WatcherEvent<K>,
+) {
+    match move ev {
+        WatcherEvent.Init => {
+            c.staging = Map.new()
+            c.in_init = true
+        }
+        WatcherEvent.InitApply { object } => {
+            let k = ObjectRef.from_object(object).key()
+            c.staging.insert(move k, move object)
+        }
+        WatcherEvent.InitDone => {
+            let fresh = std.mem.replace(mut c.staging, Map.new())
+            c.items = fresh
+            c.in_init = false
+            c.synced = true
+            c.gen += 1
+        }
+        WatcherEvent.Apply { object } => {
+            let k = ObjectRef.from_object(object).key()
+            c.items.insert(move k, move object)
+            c.gen += 1
+        }
+        WatcherEvent.Delete { object } => {
+            let k = ObjectRef.from_object(object).key()
+            if c.items.remove(k).is_some() {
+                c.gen += 1
+            }
+        }
+    }
+}
+
+pub fn Cache.get_view<K>(c: Cache<K>, key_ref: ObjectRef) -> Option<view K> from { c } {
+    c.items.get_view(key_ref.key())
+}
+
+pub fn Cache.get_by_name_view<K>(
+    c: Cache<K>,
+    ns: Option<str>,
+    name: str,
+) -> Option<view K> from { c } {
+    c.items.get_view(make_key(ns, name))
+}
+
+pub fn Cache.values_view<K>(c: Cache<K>) -> [K] from { c } {
+    c.items.values_view()
+}
+
+pub fn Cache.len<K>(c: Cache<K>) -> u64 {
+    c.items.len()
+}
+
+pub fn Cache.is_empty<K>(c: Cache<K>) -> bool {
+    c.items.len() == 0
+}
+
+pub fn Cache.generation<K>(c: Cache<K>) -> u64 {
+    c.gen
+}
+
+pub fn Cache.is_synced<K>(c: Cache<K>) -> bool {
+    c.synced
+}
+
+// ============================================================================
+// Thread-Safe Shared Reflector Store<K> & Writer<K>
+// ============================================================================
+
+priv struct StoredEntry {
+    r#namespace: Option<str>,
+    owner_uids: Vec<str>,
+    labels: Map<str, str>,
+    json: str,
+}
+
+priv struct RawStoreInner {
+    items: Map<str, StoredEntry>,
+    staging: Map<str, StoredEntry>,
+    in_init: bool,
+    gen: u64,
+    synced: bool,
+}
+
+priv fn RawStoreInner.new() -> RawStoreInner {
+    RawStoreInner {
+        items: Map.new(),
+        staging: Map.new(),
+        in_init: false,
+        gen: 0,
+        synced: false,
+    }
+}
+
+priv fn entry_from_object<K: kube.HasObjectMeta + std.Json>(obj: K) -> (str, StoredEntry) {
+    let m = obj.object_meta()
+    let key = ObjectRef.from_object(obj).key()
+    let ns: Option<str> = if m.r#namespace is .Some(n) { .Some(n.clone()) } else { .None }
+    let owner_uids: Vec<str> = Vec.with_capacity(m.owner_references.len())
+    for i in 0u64..m.owner_references.len() {
+        owner_uids.push(move m.owner_references[i].uid.clone())
+    }
+    let labels = m.labels.clone()
+    let json = std.json.encode(obj)
+    (key, StoredEntry { r#namespace: ns, owner_uids, labels, json })
+}
+
+/// Thread-safe read handle to a reflector-backed Kubernetes object cache.
+///
+/// Safe to share across `fork` tasks (e.g. a background `Reflector` and a foreground TUI).
+/// Linear: call `Store.release(move store)` (or `defer { Store.release(move store) }`) when done.
+pub linear struct Store<K> {
+    priv inner: std.sync.Shared<std.sync.Mutex<RawStoreInner>>,
+}
+
+/// Thread-safe write handle that applies `WatcherEvent<K>` updates to a `Store<K>`.
+///
+/// Linear: call `Writer.release(move writer)` when done.
+pub linear struct Writer<K> {
+    priv inner: std.sync.Shared<std.sync.Mutex<RawStoreInner>>,
+}
+
+/// Creates a linked `(Store<K>, Writer<K>)` pair backed by a shared mutex-protected cache.
+pub fn reflector_store<K>() -> (Store<K>, Writer<K>) {
+    let shared = std.sync.Shared.new_mutex(RawStoreInner.new())
+    let reader: Store<K> = Store { inner: shared.share() }
+    let writer: Writer<K> = Writer { inner: shared }
+    (reader, writer)
+}
+
+/// Duplicates a `Store<K>` read handle (e.g. to pass to another task or TUI view).
+pub fn Store.share<K>(s: Store<K>) -> Store<K> {
+    Store { inner: s.inner.share() }
+}
+
+/// Releases this `Store<K>` handle.
+pub fn Store.release<K>(move s: Store<K>) {
+    let Store { inner } = s
+    std.sync.Shared.release_mutex(move inner)
+}
+
+/// Releases this `Writer<K>` handle.
+pub fn Writer.release<K>(move w: Writer<K>) {
+    let Writer { inner } = w
+    std.sync.Shared.release_mutex(move inner)
+}
+
+/// Creates a new `Store<K>` read handle from a `Writer<K>`.
+pub fn Writer.as_reader<K>(w: Writer<K>) -> Store<K> {
+    Store { inner: w.inner.share() }
+}
+
+/// Applies one `WatcherEvent<K>` to the shared store.
+///
+/// `Init` / `InitApply` stage objects without disturbing concurrent readers; `InitDone`
+/// swaps the staged snapshot into place atomically and bumps `generation`.
+pub fn Writer.apply_event<K: kube.HasObjectMeta + std.Json>(
+    w: Writer<K>,
+    ev: WatcherEvent<K>,
+) {
+    match ev {
+        WatcherEvent.Init => {
+            w.inner.with_mutex { mut st =>
+                st.staging = Map.new()
+                st.in_init = true
+            }
+        }
+        WatcherEvent.InitApply { object } => {
+            let (k, entry) = entry_from_object(object)
+            w.inner.with_mutex { mut st =>
+                let k2 = k.clone()
+                let e2 = entry.clone()
+                st.staging.insert(move k2, move e2)
+            }
+        }
+        WatcherEvent.InitDone => {
+            w.inner.with_mutex { mut st =>
+                let fresh = std.mem.replace(mut st.staging, Map.new())
+                st.items = fresh
+                st.in_init = false
+                st.synced = true
+                st.gen += 1
+            }
+        }
+        WatcherEvent.Apply { object } => {
+            let (k, entry) = entry_from_object(object)
+            w.inner.with_mutex { mut st =>
+                let k2 = k.clone()
+                let e2 = entry.clone()
+                st.items.insert(move k2, move e2)
+                st.gen += 1
+            }
+        }
+        WatcherEvent.Delete { object } => {
+            let k = ObjectRef.from_object(object).key()
+            w.inner.with_mutex { mut st =>
+                if st.items.remove(k).is_some() {
+                    st.gen += 1
+                }
+            }
+        }
+    }
+}
+
+priv fn decode_json_list<K: std.Json>(raw_list: Vec<str>) -> Vec<K> {
+    let out: Vec<K> = Vec.with_capacity(raw_list.len())
+    for raw in raw_list {
+        let dec = try std.json.decode<K>(raw)
+        if dec is .Ok(obj) {
+            out.push(move obj)
+        }
+    }
+    out
+}
+
+/// Looks up an object by `ObjectRef`.
+pub fn Store.get<K: std.Json>(s: Store<K>, key_ref: ObjectRef) -> Option<K> {
+    let k = key_ref.key()
+    let raw: Option<str> = s.inner.with_mutex { mut st =>
+        if st.items.get_view(k) is .Some(e) {
+            .Some(e.json.clone())
+        } else {
+            .None
+        }
+    }
+    if raw is .Some(json) {
+        let dec = try std.json.decode<K>(json)
+        dec.ok()
+    } else {
+        .None
+    }
+}
+
+/// Looks up an object by optional namespace and name.
+pub fn Store.get_by_name<K: std.Json>(
+    s: Store<K>,
+    ns: Option<str>,
+    name: str,
+) -> Option<K> {
+    let k = make_key(ns, name)
+    let raw: Option<str> = s.inner.with_mutex { mut st =>
+        if st.items.get_view(k) is .Some(e) {
+            .Some(e.json.clone())
+        } else {
+            .None
+        }
+    }
+    if raw is .Some(json) {
+        let dec = try std.json.decode<K>(json)
+        dec.ok()
+    } else {
+        .None
+    }
+}
+
+/// Returns a snapshot of all objects currently in the store.
+pub fn Store.state<K: std.Json>(s: Store<K>) -> Vec<K> {
+    let raw_list: Vec<str> = s.inner.with_mutex { mut st =>
+        let vals = st.items.values_view()
+        let out: Vec<str> = Vec.with_capacity(vals.len)
+        for i in 0u64..vals.len {
+            out.push(move vals[i].json.clone())
+        }
+        out
+    }
+    decode_json_list<K>(raw_list)
+}
+
+/// Returns the number of cached objects.
+pub fn Store.len<K>(s: Store<K>) -> u64 {
+    s.inner.with_mutex { st => st.items.len() }
+}
+
+/// Returns true if the cache holds zero objects.
+pub fn Store.is_empty<K>(s: Store<K>) -> bool {
+    s.len() == 0
+}
+
+/// Returns the monotonic generation counter (bumped on every real state change).
+pub fn Store.generation<K>(s: Store<K>) -> u64 {
+    s.inner.with_mutex { st => st.gen }
+}
+
+/// Returns true once at least one initial list (`InitDone`) has completed.
+pub fn Store.is_synced<K>(s: Store<K>) -> bool {
+    s.inner.with_mutex { st => st.synced }
+}
+
+/// Returns all cached objects belonging to `ns`.
+pub fn Store.in_namespace<K: std.Json>(s: Store<K>, ns: str) -> Vec<K> {
+    let raw_list: Vec<str> = s.inner.with_mutex { mut st =>
+        let vals = st.items.values_view()
+        let out: Vec<str> = []
+        for i in 0u64..vals.len {
+            if vals[i].r#namespace is .Some(obj_ns) {
+                if obj_ns == ns {
+                    out.push(move vals[i].json.clone())
+                }
+            }
+        }
+        out
+    }
+    decode_json_list<K>(raw_list)
+}
+
+/// Returns all cached objects whose `metadata.ownerReferences` contains `owner_uid`.
+pub fn Store.owned_by<K: std.Json>(s: Store<K>, owner_uid: str) -> Vec<K> {
+    let raw_list: Vec<str> = s.inner.with_mutex { mut st =>
+        let vals = st.items.values_view()
+        let out: Vec<str> = []
+        for i in 0u64..vals.len {
+            let matched = for j in 0u64..vals[i].owner_uids.len() {
+                if vals[i].owner_uids[j] == owner_uid {
+                    break true
+                }
+            } else {
+                false
+            }
+            if matched {
+                out.push(move vals[i].json.clone())
+            }
+        }
+        out
+    }
+    decode_json_list<K>(raw_list)
+}
+
+/// Returns all cached objects matching label `key == value`.
+pub fn Store.with_label<K: std.Json>(s: Store<K>, key: str, value: str) -> Vec<K> {
+    let raw_list: Vec<str> = s.inner.with_mutex { mut st =>
+        let vals = st.items.values_view()
+        let out: Vec<str> = []
+        for i in 0u64..vals.len {
+            if vals[i].labels.get_view(key) is .Some(lv) {
+                if lv == value {
+                    out.push(move vals[i].json.clone())
+                }
+            }
+        }
+        out
+    }
+    decode_json_list<K>(raw_list)
+}

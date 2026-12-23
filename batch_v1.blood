@@ -1,0 +1,126 @@
+namespace kube.batch.v1
+
+// ============================================================================
+// Job
+// ============================================================================
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct JobSpec {
+    @std.Json(omit_empty: true)
+    pub parallelism: Option<i32> = .None,
+    @std.Json(omit_empty: true)
+    pub completions: Option<i32> = .None,
+    @std.Json(omit_empty: true)
+    pub backoff_limit: Option<i32> = .None,
+    @std.Json(omit_empty: true)
+    pub suspend: Option<bool> = .None,
+    pub template: kube.apps.v1.PodTemplateSpec = kube.apps.v1.PodTemplateSpec {},
+}
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct JobStatus {
+    @std.Json(omit_empty: true)
+    pub active: Option<i32> = .None,
+    @std.Json(omit_empty: true)
+    pub succeeded: Option<i32> = .None,
+    @std.Json(omit_empty: true)
+    pub failed: Option<i32> = .None,
+    @std.Json(omit_empty: true)
+    pub start_time: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub completion_time: Option<str> = .None,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct Job {
+    @std.Json(omit_empty: true)
+    pub api_version: Option<str> = .Some("batch/v1"),
+    @std.Json(omit_empty: true)
+    pub kind: Option<str> = .Some("Job"),
+    pub metadata: kube.ObjectMeta = kube.ObjectMeta {},
+    @std.Json(omit_empty: true)
+    pub spec: Option<JobSpec> = .None,
+    @std.Json(omit_empty: true)
+    pub status: Option<JobStatus> = .None,
+}
+
+impl kube.Resource for Job {
+    fn api_resource() -> kube.ApiResource {
+        kube.ApiResource.new("batch", "v1", "Job", "jobs", kube.Scope.Namespaced)
+    }
+
+    fn meta(obj: Job) -> view kube.ObjectMeta {
+        obj.metadata
+    }
+}
+
+impl kube.HasObjectMeta for Job {
+    fn object_meta(obj: Job) -> view kube.ObjectMeta {
+        obj.metadata
+    }
+}
+
+// ============================================================================
+// CronJob
+// ============================================================================
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct JobTemplateSpec {
+    pub metadata: kube.ObjectMeta = kube.ObjectMeta {},
+    @std.Json(omit_empty: true)
+    pub spec: Option<JobSpec> = .None,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct CronJobSpec {
+    pub schedule: str,
+    @std.Json(omit_empty: true)
+    pub suspend: Option<bool> = .None,
+    @std.Json(omit_empty: true)
+    pub concurrency_policy: Option<str> = .None,
+    pub job_template: JobTemplateSpec = JobTemplateSpec {},
+}
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct CronJobStatus {
+    @std.Json(omit_empty: true)
+    pub last_schedule_time: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub last_successful_time: Option<str> = .None,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct CronJob {
+    @std.Json(omit_empty: true)
+    pub api_version: Option<str> = .Some("batch/v1"),
+    @std.Json(omit_empty: true)
+    pub kind: Option<str> = .Some("CronJob"),
+    pub metadata: kube.ObjectMeta = kube.ObjectMeta {},
+    @std.Json(omit_empty: true)
+    pub spec: Option<CronJobSpec> = .None,
+    @std.Json(omit_empty: true)
+    pub status: Option<CronJobStatus> = .None,
+}
+
+impl kube.Resource for CronJob {
+    fn api_resource() -> kube.ApiResource {
+        kube.ApiResource.new("batch", "v1", "CronJob", "cronjobs", kube.Scope.Namespaced)
+    }
+
+    fn meta(obj: CronJob) -> view kube.ObjectMeta {
+        obj.metadata
+    }
+}
+
+impl kube.HasObjectMeta for CronJob {
+    fn object_meta(obj: CronJob) -> view kube.ObjectMeta {
+        obj.metadata
+    }
+}

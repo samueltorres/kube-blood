@@ -1,0 +1,161 @@
+namespace kube
+
+/// Query parameters for `Api.logs` and `Api.log_stream` (`/pods/<name>/log`).
+@derive(std.Eq, std.Show)
+pub struct LogParams {
+    pub container: Option<str> = .None,
+    pub follow: bool = false,
+    pub previous: bool = false,
+    pub since_seconds: Option<i64> = .None,
+    pub tail_lines: Option<i64> = .None,
+    pub timestamps: bool = false,
+    pub limit_bytes: Option<i64> = .None,
+}
+
+pub fn LogParams.default() -> LogParams {
+    LogParams {}
+}
+
+pub fn LogParams.with_container(move p: LogParams, container: str) -> LogParams {
+    LogParams { container: .Some(container.clone()), ..p }
+}
+
+pub fn LogParams.with_follow(move p: LogParams, follow: bool) -> LogParams {
+    LogParams { follow, ..p }
+}
+
+pub fn LogParams.with_tail_lines(move p: LogParams, lines: i64) -> LogParams {
+    LogParams { tail_lines: .Some(lines), ..p }
+}
+
+pub fn LogParams.to_query(p: LogParams) -> str {
+    let q: str = ""
+    if p.container is .Some(c) {
+        append_query_param(mut q, "container", c)
+    }
+    if p.follow {
+        append_query_param(mut q, "follow", "true")
+    }
+    if p.previous {
+        append_query_param(mut q, "previous", "true")
+    }
+    if p.since_seconds is .Some(s) {
+        append_query_param(mut q, "sinceSeconds", "${s}")
+    }
+    if p.tail_lines is .Some(t) {
+        append_query_param(mut q, "tailLines", "${t}")
+    }
+    if p.timestamps {
+        append_query_param(mut q, "timestamps", "true")
+    }
+    if p.limit_bytes is .Some(lb) {
+        append_query_param(mut q, "limitBytes", "${lb}")
+    }
+    q
+}
+
+/// Linear line-by-line streaming handle over a Kubernetes Pod `/log` response.
+///
+/// Must be consumed via `LogStream.close(move stream)` when finished.
+pub linear struct LogStream {
+    priv handle: http.BodyHandle,
+    priv buf: std.bytes.Bytes,
+    priv pending: Vec<str>,
+    priv eof: bool,
+}
+
+pub fn LogStream.from_handle(move handle: http.BodyHandle) -> LogStream {
+    LogStream {
+        handle,
+        buf: std.bytes.Bytes.new(),
+        pending: [],
+        eof: false,
+    }
+}
+
+priv fn drain_log_lines(
+    mut buf: std.bytes.Bytes,
+    mut pending: Vec<str>,
+    flush_final: bool,
+) {
+    let raw = buf.view_of()
+    let len = raw.len
+    let start: u64 = 0
+    let newly_parsed: Vec<str> = []
+
+    for i in 0u64..len {
+        if raw[i] == 0x0A {
+            let end = if i > start && raw[i - 1] == 0x0D { i - 1 } else { i }
+            let line = std.text.from_utf8_slice(raw[start..end]) ?? ""
+            newly_parsed.push(move line)
+            start = i + 1
+        }
+    }
+
+    if flush_final && start < len {
+        let end = if raw[len - 1] == 0x0D { len - 1 } else { len }
+        let line = std.text.from_utf8_slice(raw[start..end]) ?? ""
+        newly_parsed.push(move line)
+        start = len
+    }
+
+    if start > 0 {
+        let remaining = std.bytes.Bytes.with_capacity(len - start)
+        if start < len {
+            remaining.push_bytes(raw[start..len])
+        }
+        buf = remaining
+    }
+
+    if !newly_parsed.is_empty() {
+        newly_parsed.reverse()
+        if pending.is_empty() {
+            pending = newly_parsed
+        } else {
+            let combined: Vec<str> = []
+            combined.append_move(move newly_parsed)
+            combined.append_move(move pending)
+            pending = combined
+        }
+    }
+}
+
+/// Reads the next log line (without trailing `\r\n`), or `.None` on EOF.
+pub fn LogStream.next_line(
+    mut stream: LogStream,
+) -> Option<str> needs { http.Client } fails { Error } {
+    loop () {
+        if !stream.pending.is_empty() {
+            let pop_res = try stream.pending.pop()
+            if pop_res is .Ok(line) {
+                return .Some(line)
+            }
+            return .None
+        }
+        if stream.eof {
+            return .None
+        }
+        let chunk_res = try http.Client.read_body(mut stream.handle, 65536)
+        let chunk = match chunk_res {
+            .Ok(c) => c,
+            .Err(err) => fail Error.from_http(err),
+        }
+        if !chunk.data.is_empty() {
+            stream.buf.push_bytes(chunk.data.view_of())
+        }
+        if chunk.done {
+            stream.eof = true
+        }
+        drain_log_lines(mut stream.buf, mut stream.pending, stream.eof)
+    }
+}
+
+/// Closes the underlying HTTP log stream and releases its connection/slot.
+pub fn LogStream.close(move stream: LogStream) needs { http.Client } fails { Error } {
+    let LogStream { handle, .. } = stream
+    let res = try http.Client.close_body(move handle)
+    match res {
+        .Ok(_) => {}
+        .Err(err) => fail Error.from_http(err),
+    }
+}

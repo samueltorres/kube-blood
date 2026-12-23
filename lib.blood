@@ -1,0 +1,4 @@
+namespace kube
+
+/// Version string reported in the default `User-Agent` header.
+pub const VERSION: str = "0.1.0"

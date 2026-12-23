@@ -1,0 +1,86 @@
+namespace kube.networking.v1
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct ServiceBackendPort {
+    @std.Json(omit_empty: true)
+    pub name: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub number: Option<i32> = .None,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct IngressServiceBackend {
+    pub name: str,
+    @std.Json(omit_empty: true)
+    pub port: Option<ServiceBackendPort> = .None,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct IngressBackend {
+    @std.Json(omit_empty: true)
+    pub service: Option<IngressServiceBackend> = .None,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct HttpIngressPath {
+    @std.Json(omit_empty: true)
+    pub path: Option<str> = .None,
+    pub path_type: str,
+    pub backend: IngressBackend = IngressBackend {},
+}
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct HttpIngressRuleValue {
+    pub paths: Vec<HttpIngressPath> = [],
+}
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct IngressRule {
+    @std.Json(omit_empty: true)
+    pub host: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub http: Option<HttpIngressRuleValue> = .None,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct IngressSpec {
+    @std.Json(omit_empty: true)
+    pub ingress_class_name: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub rules: Vec<IngressRule> = [],
+}
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct Ingress {
+    @std.Json(omit_empty: true)
+    pub api_version: Option<str> = .Some("networking.k8s.io/v1"),
+    @std.Json(omit_empty: true)
+    pub kind: Option<str> = .Some("Ingress"),
+    pub metadata: kube.ObjectMeta = kube.ObjectMeta {},
+    @std.Json(omit_empty: true)
+    pub spec: Option<IngressSpec> = .None,
+}
+
+impl kube.Resource for Ingress {
+    fn api_resource() -> kube.ApiResource {
+        kube.ApiResource.new("networking.k8s.io", "v1", "Ingress", "ingresses", kube.Scope.Namespaced)
+    }
+
+    fn meta(obj: Ingress) -> view kube.ObjectMeta {
+        obj.metadata
+    }
+}
+
+impl kube.HasObjectMeta for Ingress {
+    fn object_meta(obj: Ingress) -> view kube.ObjectMeta {
+        obj.metadata
+    }
+}

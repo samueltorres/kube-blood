@@ -1,0 +1,362 @@
+namespace kube
+
+/// Percent-encodes a query parameter value per RFC 3986 unreserved characters.
+pub fn url_encode(input: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(input.len())
+    let hex = "0123456789ABCDEF"
+    for i in 0u64..input.len() {
+        let b = input.byte(i)
+        let unreserved = (b >= 0x41 && b <= 0x5A)
+            || (b >= 0x61 && b <= 0x7A)
+            || (b >= 0x30 && b <= 0x39)
+            || b == 0x2D
+            || b == 0x2E
+            || b == 0x5F
+            || b == 0x7E
+        if unreserved {
+            out.push_byte(b)
+        } else {
+            out.push_byte(0x25)
+            let hi = (b >> 4).to_u64()
+            let lo = (b & 0x0F).to_u64()
+            out.push_byte(hex.byte(hi))
+            out.push_byte(hex.byte(lo))
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn append_query_param(mut q: str, key: str, value: str) {
+    if !q.is_empty() {
+        q.push("&")
+    }
+    q.push(key)
+    q.push("=")
+    q.push(url_encode(value))
+}
+
+/// Parameters for `Api.get_with`.
+@derive(std.Eq, std.Show)
+pub struct GetParams {
+    pub resource_version: Option<str> = .None,
+}
+
+pub fn GetParams.default() -> GetParams {
+    GetParams {}
+}
+
+pub fn GetParams.to_query(p: GetParams) -> str {
+    let q: str = ""
+    if p.resource_version is .Some(rv) {
+        append_query_param(mut q, "resourceVersion", rv)
+    }
+    q
+}
+
+/// Parameters for `Api.list`.
+@derive(std.Eq, std.Show)
+pub struct ListParams {
+    pub label_selector: Option<str> = .None,
+    pub field_selector: Option<str> = .None,
+    pub timeout_seconds: Option<u32> = .None,
+    pub limit: Option<u32> = .None,
+    pub continue_token: Option<str> = .None,
+    pub resource_version: Option<str> = .None,
+}
+
+pub fn ListParams.default() -> ListParams {
+    ListParams {}
+}
+
+pub fn ListParams.labels(move p: ListParams, selector: str) -> ListParams {
+    ListParams { label_selector: .Some(selector.clone()), ..p }
+}
+
+pub fn ListParams.fields(move p: ListParams, selector: str) -> ListParams {
+    ListParams { field_selector: .Some(selector.clone()), ..p }
+}
+
+pub fn ListParams.with_limit(move p: ListParams, limit: u32) -> ListParams {
+    ListParams { limit: .Some(limit), ..p }
+}
+
+pub fn ListParams.with_continue(move p: ListParams, token: str) -> ListParams {
+    ListParams { continue_token: .Some(token.clone()), ..p }
+}
+
+pub fn ListParams.to_query(p: ListParams) -> str {
+    let q: str = ""
+    if p.label_selector is .Some(s) {
+        append_query_param(mut q, "labelSelector", s)
+    }
+    if p.field_selector is .Some(s) {
+        append_query_param(mut q, "fieldSelector", s)
+    }
+    if p.timeout_seconds is .Some(t) {
+        append_query_param(mut q, "timeoutSeconds", "${t}")
+    }
+    if p.limit is .Some(l) {
+        append_query_param(mut q, "limit", "${l}")
+    }
+    if p.continue_token is .Some(c) {
+        append_query_param(mut q, "continue", c)
+    }
+    if p.resource_version is .Some(rv) {
+        append_query_param(mut q, "resourceVersion", rv)
+    }
+    q
+}
+
+/// Parameters for `Api.create` and `Api.replace`.
+@derive(std.Eq, std.Show)
+pub struct PostParams {
+    pub dry_run: bool = false,
+    pub field_manager: Option<str> = .None,
+    pub field_validation: Option<str> = .None,
+}
+
+pub fn PostParams.default() -> PostParams {
+    PostParams {}
+}
+
+pub fn PostParams.to_query(p: PostParams) -> str {
+    let q: str = ""
+    if p.dry_run {
+        append_query_param(mut q, "dryRun", "All")
+    }
+    if p.field_manager is .Some(fm) {
+        append_query_param(mut q, "fieldManager", fm)
+    }
+    if p.field_validation is .Some(fv) {
+        append_query_param(mut q, "fieldValidation", fv)
+    }
+    q
+}
+
+/// Parameters for `Api.patch`.
+@derive(std.Eq, std.Show)
+pub struct PatchParams {
+    pub dry_run: bool = false,
+    pub field_manager: Option<str> = .None,
+    pub force: bool = false,
+}
+
+pub fn PatchParams.default() -> PatchParams {
+    PatchParams {}
+}
+
+pub fn PatchParams.apply(field_manager: str) -> PatchParams {
+    PatchParams { field_manager: .Some(field_manager.clone()) }
+}
+
+pub fn PatchParams.force_apply(move p: PatchParams) -> PatchParams {
+    PatchParams { force: true, ..p }
+}
+
+pub fn PatchParams.to_query(p: PatchParams) -> str {
+    let q: str = ""
+    if p.dry_run {
+        append_query_param(mut q, "dryRun", "All")
+    }
+    if p.field_manager is .Some(fm) {
+        append_query_param(mut q, "fieldManager", fm)
+    }
+    if p.force {
+        append_query_param(mut q, "force", "true")
+    }
+    q
+}
+
+/// Kubernetes patch strategies and their JSON/YAML payloads.
+@derive(std.Eq, std.Show)
+pub enum Patch {
+    /// Server-side apply (`application/apply-patch+yaml`). JSON is valid YAML.
+    Apply { body: str },
+    /// RFC 7386 JSON Merge Patch (`application/merge-patch+json`).
+    Merge { body: str },
+    /// Kubernetes Strategic Merge Patch (`application/strategic-merge-patch+json`).
+    Strategic { body: str },
+    /// RFC 6902 JSON Patch (`application/json-patch+json`).
+    Json { body: str },
+}
+
+pub fn Patch.content_type(p: Patch) -> str {
+    match p {
+        Patch.Apply { .. } => "application/apply-patch+yaml",
+        Patch.Merge { .. } => "application/merge-patch+json",
+        Patch.Strategic { .. } => "application/strategic-merge-patch+json",
+        Patch.Json { .. } => "application/json-patch+json",
+    }
+}
+
+pub fn Patch.body_str(p: Patch) -> str {
+    match p {
+        Patch.Apply { body } => body.clone(),
+        Patch.Merge { body } => body.clone(),
+        Patch.Strategic { body } => body.clone(),
+        Patch.Json { body } => body.clone(),
+    }
+}
+
+/// Garbage collection propagation policy for `Api.delete`.
+@derive(std.Eq, std.Show, Copy)
+pub enum PropagationPolicy {
+    Orphan,
+    Background,
+    Foreground,
+}
+
+pub fn PropagationPolicy.as_str(p: PropagationPolicy) -> str {
+    match p {
+        PropagationPolicy.Orphan => "Orphan",
+        PropagationPolicy.Background => "Background",
+        PropagationPolicy.Foreground => "Foreground",
+    }
+}
+
+/// Parameters for `Api.delete`.
+@derive(std.Eq, std.Show)
+pub struct DeleteParams {
+    pub dry_run: bool = false,
+    pub grace_period_seconds: Option<u32> = .None,
+    pub propagation_policy: Option<PropagationPolicy> = .None,
+    pub preconditions_uid: Option<str> = .None,
+    pub preconditions_rv: Option<str> = .None,
+}
+
+pub fn DeleteParams.default() -> DeleteParams {
+    DeleteParams {}
+}
+
+pub fn DeleteParams.background() -> DeleteParams {
+    DeleteParams { propagation_policy: .Some(PropagationPolicy.Background) }
+}
+
+pub fn DeleteParams.foreground() -> DeleteParams {
+    DeleteParams { propagation_policy: .Some(PropagationPolicy.Foreground) }
+}
+
+pub fn DeleteParams.orphan() -> DeleteParams {
+    DeleteParams { propagation_policy: .Some(PropagationPolicy.Orphan) }
+}
+
+pub fn DeleteParams.to_query(p: DeleteParams) -> str {
+    let q: str = ""
+    if p.dry_run {
+        append_query_param(mut q, "dryRun", "All")
+    }
+    q
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct DeletePreconditions {
+    @std.Json(omit_empty: true)
+    uid: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    resource_version: Option<str> = .None,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct DeleteOptionsBody {
+    api_version: str = "v1",
+    kind: str = "DeleteOptions",
+    @std.Json(omit_empty: true)
+    grace_period_seconds: Option<u32> = .None,
+    @std.Json(omit_empty: true)
+    propagation_policy: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    preconditions: Option<DeletePreconditions> = .None,
+}
+
+pub fn DeleteParams.to_body_json(p: DeleteParams) -> Option<str> {
+    let has_pre = p.preconditions_uid.is_some() || p.preconditions_rv.is_some()
+    if p.grace_period_seconds.is_none() && p.propagation_policy.is_none() && !has_pre {
+        return .None
+    }
+    let pre: Option<DeletePreconditions> = if has_pre {
+        .Some(DeletePreconditions {
+            uid: p.preconditions_uid.clone(),
+            resource_version: p.preconditions_rv.clone(),
+        })
+    } else {
+        .None
+    }
+    let policy: Option<str> = if p.propagation_policy is .Some(pp) {
+        .Some(pp.as_str())
+    } else {
+        .None
+    }
+    let body = DeleteOptionsBody {
+        grace_period_seconds: p.grace_period_seconds,
+        propagation_policy: policy,
+        preconditions: pre,
+    }
+    .Some(std.json.encode(body))
+}
+
+/// Parameters for `Api.watch`.
+@derive(std.Eq, std.Show)
+pub struct WatchParams {
+    pub label_selector: Option<str> = .None,
+    pub field_selector: Option<str> = .None,
+    pub timeout_seconds: Option<u32> = .None,
+    pub resource_version: Option<str> = .None,
+    pub allow_watch_bookmarks: bool = true,
+    pub send_initial_events: bool = false,
+}
+
+pub fn WatchParams.default() -> WatchParams {
+    WatchParams {}
+}
+
+pub fn WatchParams.labels(move p: WatchParams, selector: str) -> WatchParams {
+    WatchParams { label_selector: .Some(selector.clone()), ..p }
+}
+
+pub fn WatchParams.fields(move p: WatchParams, selector: str) -> WatchParams {
+    WatchParams { field_selector: .Some(selector.clone()), ..p }
+}
+
+pub fn WatchParams.to_query(p: WatchParams) -> str {
+    let q: str = ""
+    append_query_param(mut q, "watch", "true")
+    if p.label_selector is .Some(s) {
+        append_query_param(mut q, "labelSelector", s)
+    }
+    if p.field_selector is .Some(s) {
+        append_query_param(mut q, "fieldSelector", s)
+    }
+    if p.timeout_seconds is .Some(t) {
+        append_query_param(mut q, "timeoutSeconds", "${t}")
+    }
+    if p.resource_version is .Some(rv) {
+        append_query_param(mut q, "resourceVersion", rv)
+    }
+    if p.allow_watch_bookmarks {
+        append_query_param(mut q, "allowWatchBookmarks", "true")
+    }
+    if p.send_initial_events {
+        append_query_param(mut q, "sendInitialEvents", "true")
+    }
+    q
+}
+
+/// Event yielded by a Kubernetes watch stream (`Api.watch`).
+@derive(std.Eq, std.Show)
+pub enum WatchEvent<K> {
+    Added { object: K },
+    Modified { object: K },
+    Deleted { object: K },
+    Bookmark { resource_version: str },
+    Error { status: Status },
+}
+
+/// Result of `Api.delete`: Kubernetes returns either the object being deleted
+/// (e.g. when finalizers are present) or a `Status` confirmation.
+@derive(std.Eq, std.Show)
+pub enum DeleteResult<K> {
+    Object { object: K },
+    Status { status: Status },
+}

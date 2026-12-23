@@ -1,0 +1,493 @@
+namespace kube
+
+/// Authentication method used by `Client`.
+@derive(std.Eq, std.Show)
+pub enum AuthInfo {
+    None,
+    Bearer { token: str },
+    Basic { username: str, password: str },
+}
+
+/// TLS configuration loaded from kubeconfig or in-cluster ServiceAccount.
+///
+/// Custom CA roots (`ca_pem`) can be wired into `http.Client.Live` using `KubeTlsRoots`.
+/// Client certificate / key PEM bytes and `insecure_skip_tls_verify` are loaded and
+/// preserved here for custom `http.Tls` providers and future `pkg/tls` mTLS hooks.
+@derive(std.Eq, std.Show)
+pub struct TlsConfig {
+    pub ca_pem: Option<Vec<u8>> = .None,
+    pub client_cert_pem: Option<Vec<u8>> = .None,
+    pub client_key_pem: Option<Vec<u8>> = .None,
+    pub insecure_skip_tls_verify: bool = false,
+}
+
+/// Kubernetes user/group impersonation headers (`Impersonate-*`).
+@derive(std.Eq, std.Show)
+pub struct Impersonation {
+    pub user: Option<str> = .None,
+    pub uid: Option<str> = .None,
+    pub groups: Vec<str> = [],
+    pub extra: Map<str, Vec<str>> = Map.new(),
+}
+
+/// Connection and authentication configuration for a Kubernetes cluster.
+@derive(std.Eq, std.Show)
+pub struct Config {
+    pub cluster_url: str,
+    pub default_namespace: str = "default",
+    pub auth: AuthInfo = AuthInfo.None,
+    pub tls: TlsConfig = TlsConfig {},
+    pub user_agent: str = "kube-blood/0.1.0",
+    pub timeout_ms: u64 = 30000,
+    pub connect_timeout_ms: u64 = 10000,
+    pub watch_idle_timeout_ms: u64 = 0,
+    pub read_only: bool = false,
+    pub impersonation: Option<Impersonation> = .None,
+}
+
+/// Overrides when selecting a context, cluster, or user from a kubeconfig.
+@derive(std.Eq, std.Show)
+pub struct KubeconfigOptions {
+    pub context: Option<str> = .None,
+    pub cluster: Option<str> = .None,
+    pub user: Option<str> = .None,
+}
+
+pub fn KubeconfigOptions.default() -> KubeconfigOptions {
+    KubeconfigOptions {}
+}
+
+/// Creates a minimal `Config` pointing at `cluster_url` with no auth.
+pub fn Config.new(cluster_url: str) -> Config {
+    Config { cluster_url: trim_trailing_slash(cluster_url) }
+}
+
+/// Sets bearer token authentication on a `Config`.
+pub fn Config.with_bearer(move c: Config, token: str) -> Config {
+    Config { auth: AuthInfo.Bearer { token: token.clone() }, ..c }
+}
+
+/// Sets HTTP Basic authentication on a `Config`.
+pub fn Config.with_basic(move c: Config, username: str, password: str) -> Config {
+    Config {
+        auth: AuthInfo.Basic {
+            username: username.clone(),
+            password: password.clone(),
+        },
+        ..c
+    }
+}
+
+/// Sets the default namespace on a `Config`.
+pub fn Config.with_namespace(move c: Config, ns: str) -> Config {
+    Config { default_namespace: ns.clone(), ..c }
+}
+
+/// Enables or disables read-only mode (blocks POST/PUT/PATCH/DELETE at the client layer).
+pub fn Config.with_read_only(move c: Config, read_only: bool) -> Config {
+    Config { read_only, ..c }
+}
+
+/// Sets the per-request timeout in milliseconds (streaming calls keep no total ceiling).
+pub fn Config.with_timeout_ms(move c: Config, timeout_ms: u64) -> Config {
+    Config { timeout_ms, ..c }
+}
+
+/// Configures Kubernetes user/group impersonation headers.
+pub fn Config.with_impersonation(move c: Config, move imp: Impersonation) -> Config {
+    Config { impersonation: .Some(imp), ..c }
+}
+
+/// Provides a custom PEM CA bundle (such as a kubeconfig's `ca_pem`) as `std.sys.TlsRoots`.
+///
+/// Wire this around `http.Client.Live` or `http.ClientFetch` to trust a cluster's custom CA:
+/// ```blood
+/// provide { kube.KubeTlsRoots(move ca_pem) } {
+///     provide { http.Client.Live } {
+///         ...
+///     }
+/// }
+/// ```
+pub layer KubeTlsRoots(move pem: Vec<u8>): std.sys.TlsRoots {
+    fn system_roots() -> std.sys.RootSource fails { std.sys.IoError } {
+        let out = std.bytes.Bytes.with_capacity(pem.len())
+        out.push_bytes(pem.view_of())
+        std.sys.RootSource.Pem { bytes: out }
+    }
+}
+
+priv fn trim_trailing_slash(url: str) -> str {
+    let trimmed = url.trim()
+    let end = trimmed.len()
+    loop (i: u64 = end) {
+        if i > 0 && trimmed.byte(i - 1) == 0x2F {
+            continue(i - 1)
+        }
+        let s: view str = trimmed[0..i]
+        return s.to_owned()
+    }
+}
+
+priv fn decode_b64_pem(b64: str, field_name: str) -> Vec<u8> fails { Error } {
+    let cleaned = strip_ascii_ws(b64)
+    let raw = std.bytes.of_str(cleaned)
+    try {
+        std.enc.base64_decode_vec(raw.view_of(), std.enc.Base64.Standard)?
+    } catch {
+        std.Malformed { .. } => fail Error.Config { detail: "invalid base64 in $field_name" }
+    }
+}
+
+priv fn strip_ascii_ws(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b != 0x20 && b != 0x09 && b != 0x0A && b != 0x0D {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn resolve_relative_path(base_dir: str, p: str) -> str {
+    if p.starts_with("/") || base_dir.is_empty() {
+        p.clone()
+    } else {
+        std.path.join(base_dir, p)
+    }
+}
+
+priv fn yaml_str_field(doc: yaml.Doc, parent: yaml.NodeId, key: str) -> Option<str> {
+    if doc.get(parent, key) is .Some(node) {
+        doc.as_str(node)
+    } else {
+        .None
+    }
+}
+
+priv fn yaml_bool_field(doc: yaml.Doc, parent: yaml.NodeId, key: str) -> Option<bool> {
+    if doc.get(parent, key) is .Some(node) {
+        doc.as_bool(node)
+    } else {
+        .None
+    }
+}
+
+priv fn find_named_entry(
+    doc: yaml.Doc,
+    root: yaml.NodeId,
+    list_key: str,
+    target_name: str,
+    inner_key: str,
+) -> Option<yaml.NodeId> {
+    let .Some(seq) = doc.get(root, list_key) else { return .None }
+    let count = doc.child_count(seq)
+    for i in 0u64..count {
+        if doc.at(seq, i) is .Some(entry) {
+            if yaml_str_field(doc, entry, "name") is .Some(name) {
+                if name == target_name {
+                    return doc.get(entry, inner_key)
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv struct ParsedKubeconfig {
+    cluster_url: str,
+    default_namespace: str,
+    ca_data: Option<str> = .None,
+    ca_file: Option<str> = .None,
+    insecure_skip_tls_verify: bool = false,
+    token: Option<str> = .None,
+    token_file: Option<str> = .None,
+    username: Option<str> = .None,
+    password: Option<str> = .None,
+    client_cert_data: Option<str> = .None,
+    client_cert_file: Option<str> = .None,
+    client_key_data: Option<str> = .None,
+    client_key_file: Option<str> = .None,
+}
+
+priv fn parse_kubeconfig_yaml(
+    yaml_text: str,
+    opts: KubeconfigOptions,
+) -> ParsedKubeconfig fails { Error } {
+    let doc = try {
+        yaml.parse(yaml_text)?
+    } catch {
+        yaml.Error { .. } => fail Error.Yaml { detail: "failed to parse kubeconfig YAML" }
+    }
+    let .Some(root) = doc.root_id() else {
+        fail Error.Config { detail: "kubeconfig is empty" }
+    }
+
+    let ctx_name = if opts.context is .Some(c) {
+        c.clone()
+    } else if yaml_str_field(doc, root, "current-context") is .Some(c) {
+        c
+    } else {
+        ""
+    }
+
+    let cluster_name: str = ""
+    let user_name: str = ""
+    let default_ns: str = "default"
+
+    if !ctx_name.is_empty() {
+        let .Some(ctx_node) = find_named_entry(doc, root, "contexts", ctx_name, "context") else {
+            fail Error.Config { detail: "context '$ctx_name' not found in kubeconfig" }
+        }
+        if yaml_str_field(doc, ctx_node, "cluster") is .Some(cn) {
+            cluster_name = cn
+        }
+        if yaml_str_field(doc, ctx_node, "user") is .Some(un) {
+            user_name = un
+        }
+        if yaml_str_field(doc, ctx_node, "namespace") is .Some(ns) {
+            if !ns.is_empty() {
+                default_ns = ns
+            }
+        }
+    }
+
+    if opts.cluster is .Some(cn) {
+        cluster_name = cn.clone()
+    }
+    if opts.user is .Some(un) {
+        user_name = un.clone()
+    }
+
+    if cluster_name.is_empty() {
+        fail Error.Config { detail: "no cluster selected in kubeconfig" }
+    }
+
+    let .Some(cluster_node) = find_named_entry(doc, root, "clusters", cluster_name, "cluster") else {
+        fail Error.Config { detail: "cluster '$cluster_name' not found in kubeconfig" }
+    }
+
+    let .Some(server) = yaml_str_field(doc, cluster_node, "server") else {
+        fail Error.Config { detail: "cluster '$cluster_name' is missing 'server'" }
+    }
+    if server.trim().is_empty() {
+        fail Error.Config { detail: "cluster '$cluster_name' has empty 'server'" }
+    }
+
+    let ca_data = yaml_str_field(doc, cluster_node, "certificate-authority-data")
+    let ca_file = yaml_str_field(doc, cluster_node, "certificate-authority")
+    let insecure = yaml_bool_field(doc, cluster_node, "insecure-skip-tls-verify") ?? false
+
+    let token: Option<str> = .None
+    let token_file: Option<str> = .None
+    let username: Option<str> = .None
+    let password: Option<str> = .None
+    let client_cert_data: Option<str> = .None
+    let client_cert_file: Option<str> = .None
+    let client_key_data: Option<str> = .None
+    let client_key_file: Option<str> = .None
+
+    if !user_name.is_empty() {
+        if find_named_entry(doc, root, "users", user_name, "user") is .Some(user_node) {
+            token = yaml_str_field(doc, user_node, "token")
+            token_file = yaml_str_field(doc, user_node, "tokenFile")
+            username = yaml_str_field(doc, user_node, "username")
+            password = yaml_str_field(doc, user_node, "password")
+            client_cert_data = yaml_str_field(doc, user_node, "client-certificate-data")
+            client_cert_file = yaml_str_field(doc, user_node, "client-certificate")
+            client_key_data = yaml_str_field(doc, user_node, "client-key-data")
+            client_key_file = yaml_str_field(doc, user_node, "client-key")
+        }
+    }
+
+    ParsedKubeconfig {
+        cluster_url: trim_trailing_slash(server),
+        default_namespace: default_ns,
+        ca_data,
+        ca_file,
+        insecure_skip_tls_verify: insecure,
+        token,
+        token_file,
+        username,
+        password,
+        client_cert_data,
+        client_cert_file,
+        client_key_data,
+        client_key_file,
+    }
+}
+
+/// Parses a kubeconfig YAML string using only inline (`*-data`, `token`, `username`/`password`)
+/// fields without filesystem access.
+pub fn Config.from_kubeconfig_yaml(
+    yaml_text: str,
+    opts: KubeconfigOptions = KubeconfigOptions.default(),
+) -> Config fails { Error } {
+    let parsed = parse_kubeconfig_yaml(yaml_text, opts)?
+
+    let ca_pem: Option<Vec<u8>> = if parsed.ca_data is .Some(b64) {
+        .Some(decode_b64_pem(b64, "certificate-authority-data")?)
+    } else {
+        .None
+    }
+    let client_cert_pem: Option<Vec<u8>> = if parsed.client_cert_data is .Some(b64) {
+        .Some(decode_b64_pem(b64, "client-certificate-data")?)
+    } else {
+        .None
+    }
+    let client_key_pem: Option<Vec<u8>> = if parsed.client_key_data is .Some(b64) {
+        .Some(decode_b64_pem(b64, "client-key-data")?)
+    } else {
+        .None
+    }
+
+    let auth = if parsed.token is .Some(t) {
+        AuthInfo.Bearer { token: t }
+    } else if parsed.username is .Some(u) {
+        AuthInfo.Basic { username: u, password: parsed.password ?? "" }
+    } else {
+        AuthInfo.None
+    }
+
+    Config {
+        cluster_url: parsed.cluster_url,
+        default_namespace: parsed.default_namespace,
+        auth,
+        tls: TlsConfig {
+            ca_pem,
+            client_cert_pem,
+            client_key_pem,
+            insecure_skip_tls_verify: parsed.insecure_skip_tls_verify,
+        },
+    }
+}
+
+priv fn read_file_bytes(path: str) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
+    try {
+        std.sys.Fs.read(path)?
+    } catch {
+        std.sys.IoError { .. } => fail Error.Io { detail: "failed to read file '$path'" }
+    }
+}
+
+priv fn read_file_text(path: str) -> str needs { std.sys.Fs } fails { Error } {
+    try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => fail Error.Io { detail: "failed to read file '$path'" }
+        std.Malformed { .. } => fail Error.Config { detail: "file '$path' is not valid UTF-8" }
+    }
+}
+
+/// Loads a `Config` from a kubeconfig file on disk, resolving both inline base64 data
+/// and relative/absolute file paths (`certificate-authority`, `client-certificate`,
+/// `client-key`, `tokenFile`).
+pub fn Config.from_kubeconfig_file(
+    path: str,
+    opts: KubeconfigOptions = KubeconfigOptions.default(),
+) -> Config needs { std.sys.Fs } fails { Error } {
+    let yaml_text = read_file_text(path)?
+    let base_dir = std.path.parent(path) ?? "."
+    let parsed = parse_kubeconfig_yaml(yaml_text, opts)?
+
+    let ca_pem: Option<Vec<u8>> = if parsed.ca_data is .Some(b64) {
+        .Some(decode_b64_pem(b64, "certificate-authority-data")?)
+    } else if parsed.ca_file is .Some(f) {
+        .Some(read_file_bytes(resolve_relative_path(base_dir, f))?)
+    } else {
+        .None
+    }
+
+    let client_cert_pem: Option<Vec<u8>> = if parsed.client_cert_data is .Some(b64) {
+        .Some(decode_b64_pem(b64, "client-certificate-data")?)
+    } else if parsed.client_cert_file is .Some(f) {
+        .Some(read_file_bytes(resolve_relative_path(base_dir, f))?)
+    } else {
+        .None
+    }
+
+    let client_key_pem: Option<Vec<u8>> = if parsed.client_key_data is .Some(b64) {
+        .Some(decode_b64_pem(b64, "client-key-data")?)
+    } else if parsed.client_key_file is .Some(f) {
+        .Some(read_file_bytes(resolve_relative_path(base_dir, f))?)
+    } else {
+        .None
+    }
+
+    let auth = if parsed.token is .Some(t) {
+        AuthInfo.Bearer { token: t }
+    } else if parsed.token_file is .Some(tf) {
+        let token_text = read_file_text(resolve_relative_path(base_dir, tf))?
+        AuthInfo.Bearer { token: token_text.trim() }
+    } else if parsed.username is .Some(u) {
+        AuthInfo.Basic { username: u, password: parsed.password ?? "" }
+    } else {
+        AuthInfo.None
+    }
+
+    Config {
+        cluster_url: parsed.cluster_url,
+        default_namespace: parsed.default_namespace,
+        auth,
+        tls: TlsConfig {
+            ca_pem,
+            client_cert_pem,
+            client_key_pem,
+            insecure_skip_tls_verify: parsed.insecure_skip_tls_verify,
+        },
+    }
+}
+
+pub const INCLUSTER_SA_DIR: str = "/var/run/secrets/kubernetes.io/serviceaccount"
+
+/// Loads Kubernetes in-cluster configuration from `KUBERNETES_SERVICE_HOST`,
+/// `KUBERNETES_SERVICE_PORT`, and `/var/run/secrets/kubernetes.io/serviceaccount/`.
+pub fn Config.incluster() -> Config needs { std.sys.Env, std.sys.Fs } fails { Error } {
+    let .Some(host) = std.sys.Env.var("KUBERNETES_SERVICE_HOST") else {
+        fail Error.Config { detail: "KUBERNETES_SERVICE_HOST is not set" }
+    }
+    let .Some(port) = std.sys.Env.var("KUBERNETES_SERVICE_PORT") else {
+        fail Error.Config { detail: "KUBERNETES_SERVICE_PORT is not set" }
+    }
+    if host.is_empty() || port.is_empty() {
+        fail Error.Config { detail: "KUBERNETES_SERVICE_HOST or KUBERNETES_SERVICE_PORT is empty" }
+    }
+    let cluster_url = if host.contains(":") {
+        "https://[$host]:$port"
+    } else {
+        "https://$host:$port"
+    }
+
+    let token_path = "$INCLUSTER_SA_DIR/token"
+    let ca_path = "$INCLUSTER_SA_DIR/ca.crt"
+    let ns_path = "$INCLUSTER_SA_DIR/namespace"
+
+    let token = read_file_text(token_path)?.trim()
+    let ca_pem = read_file_bytes(ca_path)?
+    let ns_exists = std.sys.Fs.exists(ns_path) ?? false
+    let default_ns = if ns_exists {
+        let ns_raw = read_file_text(ns_path)?.trim()
+        if ns_raw.is_empty() { "default" } else { ns_raw }
+    } else {
+        "default"
+    }
+
+    Config {
+        cluster_url,
+        default_namespace: default_ns,
+        auth: AuthInfo.Bearer { token },
+        tls: TlsConfig { ca_pem: .Some(ca_pem) },
+    }
+}
+
+/// Infers cluster configuration: tries in-cluster ServiceAccount first if
+/// `KUBERNETES_SERVICE_HOST` is present, otherwise merges `$KUBECONFIG` or loads `~/.kube/config`.
+pub fn Config.infer() -> Config needs { std.sys.Env, std.sys.Fs } fails { Error } {
+    if std.sys.Env.var("KUBERNETES_SERVICE_HOST") is .Some(h) {
+        if !h.is_empty() {
+            return Config.incluster()?
+        }
+    }
+    let kc = Kubeconfig.load()?
+    kc.to_config(KubeconfigOptions.default())?
+}

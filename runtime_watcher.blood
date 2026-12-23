@@ -1,0 +1,392 @@
+namespace kube.runtime
+
+/// Exponential backoff settings for `Watcher<K>` error recovery.
+@derive(std.Eq, std.Show, Copy)
+pub struct BackoffConfig {
+    pub initial_ms: u64 = 500,
+    pub max_ms: u64 = 30000,
+    pub factor: u64 = 2,
+}
+
+pub fn BackoffConfig.default() -> BackoffConfig {
+    BackoffConfig {}
+}
+
+/// Computes the backoff delay in milliseconds for 1-based `attempt` (capped at `max_ms`).
+pub fn BackoffConfig.delay_ms(cfg: BackoffConfig, attempt: u32) -> u64 {
+    if attempt == 0 || cfg.initial_ms == 0 {
+        return 0
+    }
+    let delay = cfg.initial_ms
+    let mult = if cfg.factor < 1 { 1u64 } else { cfg.factor }
+    let steps = attempt - 1
+    for _ in 0u32..steps {
+        if delay >= cfg.max_ms {
+            return cfg.max_ms
+        }
+        let next = delay.saturating_mul(mult)
+        if next >= cfg.max_ms {
+            return cfg.max_ms
+        }
+        delay = next
+    }
+    if delay > cfg.max_ms { cfg.max_ms } else { delay }
+}
+
+/// Configuration for `Watcher<K>`.
+@derive(std.Eq, std.Show)
+pub struct WatcherConfig {
+    pub label_selector: Option<str> = .None,
+    pub field_selector: Option<str> = .None,
+    pub page_size: u32 = 500,
+    pub watch_timeout_seconds: u32 = 290,
+    pub allow_watch_bookmarks: bool = true,
+    pub backoff: BackoffConfig = BackoffConfig.default(),
+    /// Optional cap on consecutive transient errors before `Watcher.next` fails.
+    /// `.None` retries indefinitely (matching `kube-rs`'s default resilient watcher).
+    pub max_consecutive_errors: Option<u32> = .None,
+}
+
+pub fn WatcherConfig.default() -> WatcherConfig {
+    WatcherConfig {}
+}
+
+pub fn WatcherConfig.labels(move c: WatcherConfig, selector: str) -> WatcherConfig {
+    WatcherConfig { label_selector: .Some(selector.clone()), ..c }
+}
+
+pub fn WatcherConfig.fields(move c: WatcherConfig, selector: str) -> WatcherConfig {
+    WatcherConfig { field_selector: .Some(selector.clone()), ..c }
+}
+
+@derive(std.Eq, std.Show, Copy)
+priv enum WatcherPhase {
+    NeedInit,
+    FetchingPages,
+    FinishingInit,
+    Watching,
+}
+
+/// Resilient Kubernetes list-then-watch informer state machine, mirroring `kube_runtime::watcher`.
+///
+/// Handles paginated initial lists, watch resumption from `resourceVersion`, silent
+/// `BOOKMARK` RV tracking, automatic `410 Gone` relists, and exponential backoff on errors.
+///
+/// Linear: call `Watcher.close(move w)` (or `defer { Watcher.close(move w) }`) when finished.
+pub linear struct Watcher<K> {
+    priv api: kube.Api<K>,
+    priv config: WatcherConfig,
+    priv phase: WatcherPhase,
+    priv resource_version: Option<str>,
+    priv continue_token: Option<str>,
+    priv buffered_init: Vec<K>,
+    priv stream: Option<kube.WatchStream<K>>,
+    priv consecutive_errors: u32,
+    priv relists: u64,
+}
+
+/// Creates a new `Watcher<K>` over `api`.
+pub fn Watcher.new<K>(
+    api: kube.Api<K>,
+    config: WatcherConfig = WatcherConfig.default(),
+) -> Watcher<K> {
+    Watcher {
+        api: api.clone(),
+        config: config.clone(),
+        phase: WatcherPhase.NeedInit,
+        resource_version: .None,
+        continue_token: .None,
+        buffered_init: [],
+        stream: .None,
+        consecutive_errors: 0,
+        relists: 0,
+    }
+}
+
+/// Returns the latest observed `resourceVersion`, if any.
+pub fn Watcher.resource_version<K>(w: Watcher<K>) -> Option<str> {
+    w.resource_version.clone()
+}
+
+/// Returns how many times this watcher has restarted from a full list (excluding the first).
+pub fn Watcher.relist_count<K>(w: Watcher<K>) -> u64 {
+    w.relists
+}
+
+priv fn close_stream_quiet<K>(move s: kube.WatchStream<K>) needs { http.Client } {
+    let res = try kube.WatchStream.close(move s)
+    if res.is_err() {
+        return
+    }
+}
+
+priv fn put_stream<K: std.Storable>(
+    mut slot: Option<kube.WatchStream<K>>,
+    move s: kube.WatchStream<K>,
+) needs { http.Client } {
+    let prev = std.mem.replace(mut slot, .Some(s))
+    match move prev {
+        .Some(old) => close_stream_quiet(move old),
+        .None => {}
+    }
+}
+
+priv fn close_optional_stream<K: std.Storable>(
+    mut slot: Option<kube.WatchStream<K>>,
+) needs { http.Client } {
+    let taken = std.mem.replace(mut slot, .None)
+    match move taken {
+        .Some(s) => close_stream_quiet(move s),
+        .None => {}
+    }
+}
+
+/// Closes any open watch stream and consumes this `Watcher<K>`.
+pub fn Watcher.close<K>(move w: Watcher<K>) needs { http.Client } {
+    let Watcher { stream, .. } = w
+    match move stream {
+        .Some(s) => close_stream_quiet(move s),
+        .None => {}
+    }
+}
+
+priv fn handle_transient_error(
+    config: WatcherConfig,
+    mut consecutive_errors: u32,
+    err: kube.Error,
+) needs { std.sys.Clock } fails { kube.Error } {
+    consecutive_errors += 1
+    if config.max_consecutive_errors is .Some(max_errs) {
+        if consecutive_errors >= max_errs {
+            fail err.clone()
+        }
+    }
+    let delay = config.backoff.delay_ms(consecutive_errors)
+    if delay > 0 {
+        std.sys.Clock.sleep(std.time.millis(delay.to_i64()))
+    }
+}
+
+priv fn update_rv_from_object<K: kube.HasObjectMeta>(
+    mut rv_slot: Option<str>,
+    obj: K,
+) {
+    if obj.object_meta().resource_version is .Some(rv) {
+        if !rv.is_empty() {
+            rv_slot = .Some(rv.clone())
+        }
+    }
+}
+
+/// Pulls the next high-level `WatcherEvent<K>` from the informer state machine.
+pub fn Watcher.next<K: kube.HasObjectMeta + std.Json + std.Storable>(
+    mut w: Watcher<K>,
+) -> WatcherEvent<K> needs { http.Client, std.sys.Clock } fails { kube.Error } {
+    loop () {
+        // 1. Drain any buffered InitApply objects from the current list page.
+        if !w.buffered_init.is_empty() {
+            let pop_res = try w.buffered_init.pop()
+            if pop_res is .Ok(obj) {
+                return WatcherEvent.InitApply { object: obj }
+            }
+        }
+
+        match w.phase {
+            WatcherPhase.NeedInit => {
+                close_optional_stream(mut w.stream)
+                w.continue_token = .None
+                w.phase = WatcherPhase.FetchingPages
+                return WatcherEvent.Init
+            }
+            WatcherPhase.FetchingPages => {
+                let lp = kube.ListParams {
+                    label_selector: w.config.label_selector.clone(),
+                    field_selector: w.config.field_selector.clone(),
+                    limit: .Some(w.config.page_size),
+                    continue_token: w.continue_token.clone(),
+                }
+                let list_res = try w.api.list(lp)
+                match list_res {
+                    .Ok(page) => {
+                        w.consecutive_errors = 0
+                        if page.metadata.resource_version is .Some(rv) {
+                            if !rv.is_empty() {
+                                w.resource_version = .Some(rv)
+                            }
+                        }
+                        let next_cont: Option<str> = if page.metadata.continue_token is .Some(c) {
+                            if c.is_empty() { .None } else { .Some(c) }
+                        } else {
+                            .None
+                        }
+                        w.continue_token = next_cont
+
+                        let items = page.items
+                        items.reverse()
+                        w.buffered_init = items
+
+                        if w.continue_token.is_none() {
+                            w.phase = WatcherPhase.FinishingInit
+                        }
+                    }
+                    .Err(err) => {
+                        handle_transient_error(w.config, mut w.consecutive_errors, err)?
+                    }
+                }
+            }
+            WatcherPhase.FinishingInit => {
+                w.phase = WatcherPhase.Watching
+                return WatcherEvent.InitDone
+            }
+            WatcherPhase.Watching => {
+                // Ensure we have an open WatchStream.
+                if w.stream.is_none() {
+                    let wp = kube.WatchParams {
+                        label_selector: w.config.label_selector.clone(),
+                        field_selector: w.config.field_selector.clone(),
+                        timeout_seconds: .Some(w.config.watch_timeout_seconds),
+                        resource_version: w.resource_version.clone(),
+                        allow_watch_bookmarks: w.config.allow_watch_bookmarks,
+                    }
+                    let open_res = try w.api.watch(wp)
+                    match open_res {
+                        .Ok(s) => {
+                            put_stream(mut w.stream, move s)
+                            w.consecutive_errors = 0
+                        }
+                        .Err(err) => {
+                            if err.is_gone() {
+                                w.resource_version = .None
+                                w.relists += 1
+                                w.phase = WatcherPhase.NeedInit
+                            } else {
+                                handle_transient_error(w.config, mut w.consecutive_errors, err)?
+                            }
+                        }
+                    }
+                }
+
+                // Poll the open WatchStream.
+                let taken = std.mem.replace(mut w.stream, .None)
+                match move taken {
+                    .None => {}
+                    .Some(stream) => {
+                        let next_res = try stream.next()
+                        match next_res {
+                            .Ok(opt_ev) => {
+                                match opt_ev {
+                                    .Some(kube.WatchEvent.Added { object }) => {
+                                        w.consecutive_errors = 0
+                                        update_rv_from_object(mut w.resource_version, object)
+                                        put_stream(mut w.stream, move stream)
+                                        return WatcherEvent.Apply { object }
+                                    }
+                                    .Some(kube.WatchEvent.Modified { object }) => {
+                                        w.consecutive_errors = 0
+                                        update_rv_from_object(mut w.resource_version, object)
+                                        put_stream(mut w.stream, move stream)
+                                        return WatcherEvent.Apply { object }
+                                    }
+                                    .Some(kube.WatchEvent.Deleted { object }) => {
+                                        w.consecutive_errors = 0
+                                        update_rv_from_object(mut w.resource_version, object)
+                                        put_stream(mut w.stream, move stream)
+                                        return WatcherEvent.Delete { object }
+                                    }
+                                    .Some(kube.WatchEvent.Bookmark { resource_version }) => {
+                                        w.consecutive_errors = 0
+                                        if !resource_version.is_empty() {
+                                            w.resource_version = .Some(resource_version)
+                                        }
+                                        put_stream(mut w.stream, move stream)
+                                    }
+                                    .Some(kube.WatchEvent.Error { status }) => {
+                                        close_stream_quiet(move stream)
+                                        let api_err = kube.Error.Api { status }
+                                        if api_err.is_gone() {
+                                            w.resource_version = .None
+                                            w.relists += 1
+                                            w.phase = WatcherPhase.NeedInit
+                                        } else {
+                                            handle_transient_error(
+                                                w.config,
+                                                mut w.consecutive_errors,
+                                                api_err,
+                                            )?
+                                        }
+                                    }
+                                    .None => {
+                                        // Clean server-side watch timeout / EOF: reconnect from latest RV.
+                                        close_stream_quiet(move stream)
+                                    }
+                                }
+                            }
+                            .Err(err) => {
+                                close_stream_quiet(move stream)
+                                if err.is_gone() {
+                                    w.resource_version = .None
+                                    w.relists += 1
+                                    w.phase = WatcherPhase.NeedInit
+                                } else {
+                                    handle_transient_error(w.config, mut w.consecutive_errors, err)?
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Connects a `Watcher<K>` to a `Writer<K>` so every informer event keeps the
+/// backing `Store<K>` synchronized, mirroring `kube_runtime::reflector`.
+///
+/// Linear: call `Reflector.close(move r)` when finished.
+pub linear struct Reflector<K> {
+    priv watcher: Watcher<K>,
+    priv writer: Writer<K>,
+}
+
+/// Creates a `Reflector<K>` from a `Watcher<K>` and a `Writer<K>`.
+pub fn Reflector.new<K>(move watcher: Watcher<K>, move writer: Writer<K>) -> Reflector<K> {
+    Reflector { watcher, writer }
+}
+
+/// Pulls the next `WatcherEvent<K>`, applies it to the backing `Store<K>`, and returns it.
+pub fn Reflector.step<K: kube.HasObjectMeta + std.Json + std.Storable>(
+    mut r: Reflector<K>,
+) -> WatcherEvent<K> needs { http.Client, std.sys.Clock } fails { kube.Error } {
+    let ev = r.watcher.next()?
+    r.writer.apply_event(ev)
+    ev
+}
+
+/// Pumps `Reflector.step` until the initial list completes (`WatcherEvent.InitDone`).
+pub fn Reflector.sync_initial<K: kube.HasObjectMeta + std.Json + std.Storable>(
+    mut r: Reflector<K>,
+) needs { http.Client, std.sys.Clock } fails { kube.Error } {
+    loop () {
+        let ev = r.step()?
+        if ev is WatcherEvent.InitDone {
+            return
+        }
+    }
+}
+
+/// Returns how many relists the underlying watcher has performed.
+pub fn Reflector.relist_count<K>(r: Reflector<K>) -> u64 {
+    r.watcher.relist_count()
+}
+
+/// Returns the latest observed `resourceVersion`.
+pub fn Reflector.resource_version<K>(r: Reflector<K>) -> Option<str> {
+    r.watcher.resource_version()
+}
+
+/// Closes the underlying watcher and releases the store writer.
+pub fn Reflector.close<K>(move r: Reflector<K>) needs { http.Client } {
+    let Reflector { watcher, writer } = r
+    Watcher.close(move watcher)
+    Writer.release(move writer)
+}

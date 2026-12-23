@@ -1,0 +1,416 @@
+namespace kube
+
+// ============================================================================
+// In-Process Mock Kubernetes API Server (implements http.Client)
+// ============================================================================
+
+priv struct RecordedRequest {
+    method: http.Method,
+    url: str,
+    auth: Option<str>,
+    content_type: Option<str>,
+    body: str,
+}
+
+priv struct MockResponse {
+    status: u16,
+    chunks: Vec<str>,
+}
+
+priv struct OpenStreamState {
+    chunks: Vec<str>,
+    cursor: u64,
+    alive: bool,
+}
+
+priv struct MockServerState {
+    recorded: Vec<RecordedRequest>,
+    queued: Vec<MockResponse>,
+    next_idx: u64,
+    streams: Vec<OpenStreamState>,
+}
+
+priv fn MockServerState.new(move responses: Vec<MockResponse>) -> MockServerState {
+    MockServerState {
+        recorded: [],
+        queued: responses,
+        next_idx: 0,
+        streams: [],
+    }
+}
+
+priv fn extract_body_str(body: http.ClientBody) -> str {
+    match body {
+        http.ClientBody.Empty => "",
+        http.ClientBody.Text { data } => data.clone(),
+        http.ClientBody.Json { data } => data.clone(),
+        http.ClientBody.Bytes { data } => std.text.from_utf8_slice(data.view_of()) ?? "",
+    }
+}
+
+priv layer MockKubeServer(
+    state: std.sync.Shared<std.sync.Mutex<MockServerState>>,
+): http.Client {
+    let cap: http.BodyMintCap = http.next_client_issuer()
+
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        let rec = RecordedRequest {
+            method: req.method,
+            url: req.url.clone(),
+            auth: req.headers.get("Authorization"),
+            content_type: req.headers.get("Content-Type"),
+            body: extract_body_str(req.body),
+        }
+        let opened_info: Result<(u16, u32), http.ClientError> = state.with_mutex { mut st =>
+            st.recorded.push(move rec)
+            if st.next_idx >= st.queued.len() {
+                .Err(http.ClientError.Request {
+                    method: req.method,
+                    url: req.url.clone(),
+                    kind: http.RequestError.Transport { detail: "mock queue exhausted" },
+                })
+            } else {
+                let idx = st.next_idx
+                st.next_idx += 1
+                let resp = st.queued[idx].clone()
+                let slot = st.streams.len().to_u32()
+                st.streams.push(OpenStreamState {
+                    chunks: resp.chunks,
+                    cursor: 0,
+                    alive: true,
+                })
+                .Ok((resp.status, slot))
+            }
+        }
+        match opened_info {
+            .Ok((status, slot)) => {
+                let handle = http.BodyHandle.mint(cap, slot, 1)
+                http.OpenedResponse.new(status, http.ClientHeaders.new(), move handle)
+            }
+            .Err(err) => fail err,
+        }
+    }
+
+    fn read_body(
+        mut handle: http.BodyHandle,
+        max_bytes: u64,
+    ) -> http.ClientBodyChunk fails { http.ClientError } {
+        let _ = max_bytes
+        let .Some((slot, _)) = http.BodyHandle.parts(cap, handle) else {
+            fail http.ClientError.Request {
+                method: http.Method.Get,
+                url: "",
+                kind: http.RequestError.BodyRead { detail: "invalid body handle" },
+            }
+        }
+        let slot_idx = slot.to_u64()
+        let chunk: http.ClientBodyChunk = state.with_mutex { mut st =>
+            let s = st.streams[slot_idx]
+            if !s.alive || s.cursor >= s.chunks.len() {
+                http.ClientBodyChunk { data: [], done: true }
+            } else {
+                let data = std.bytes.of_str(s.chunks[s.cursor])
+                let next_cur = s.cursor + 1
+                let done = next_cur >= s.chunks.len()
+                st.streams[slot_idx] = OpenStreamState {
+                    chunks: s.chunks,
+                    cursor: next_cur,
+                    alive: s.alive,
+                }
+                http.ClientBodyChunk { data, done }
+            }
+        }
+        chunk
+    }
+
+    fn close_body(move handle: http.BodyHandle) fails { http.ClientError } {
+        let .Some((slot, _)) = http.BodyHandle.unpack(cap, move handle) else {
+            return
+        }
+        let slot_idx = slot.to_u64()
+        state.with_mutex { mut st =>
+            if slot_idx < st.streams.len() {
+                let s = st.streams[slot_idx]
+                st.streams[slot_idx] = OpenStreamState {
+                    chunks: s.chunks,
+                    cursor: s.cursor,
+                    alive: false,
+                }
+            }
+        }
+    }
+
+    fn execute_all(
+        reqs: [http.ClientRequest],
+        max_in_flight: u64,
+    ) -> Vec<Result<http.ClientResponse, http.ClientError>> {
+        let _ = reqs
+        let _ = max_in_flight
+        []
+    }
+}
+
+priv fn make_mock_state(
+    move responses: Vec<MockResponse>,
+) -> std.sync.Shared<std.sync.Mutex<MockServerState>> {
+    std.sync.Shared.new(std.sync.Mutex.new(MockServerState.new(move responses)))
+}
+
+// ============================================================================
+// Mock Integration Tests: CRUD, Patch, Status, Delete, Errors, Dynamic, Watch
+// ============================================================================
+
+test "Api<Pod> get, get_opt 404, list, create, replace, and bearer auth" {
+    let pod_json = "{\"apiVersion\":\"v1\",\"kind\":\"Pod\",\"metadata\":{\"name\":\"web-0\",\"namespace\":\"default\",\"resourceVersion\":\"10\"},\"spec\":{\"containers\":[{\"name\":\"nginx\",\"image\":\"nginx:1.27\"}]}}"
+    let not_found_json = "{\"apiVersion\":\"v1\",\"kind\":\"Status\",\"status\":\"Failure\",\"message\":\"pods \\\"missing\\\" not found\",\"reason\":\"NotFound\",\"code\":404}"
+    let list_json = "{\"apiVersion\":\"v1\",\"kind\":\"PodList\",\"metadata\":{\"resourceVersion\":\"11\"},\"items\":[$pod_json]}"
+
+    let state = make_mock_state([
+        MockResponse { status: 200, chunks: [pod_json.clone()] },
+        MockResponse { status: 404, chunks: [not_found_json] },
+        MockResponse { status: 200, chunks: [list_json] },
+        MockResponse { status: 201, chunks: [pod_json.clone()] },
+        MockResponse { status: 200, chunks: [pod_json.clone()] },
+    ])
+    defer { std.sync.Shared.release_mutex(move state) }
+
+    let cfg = Config.new("https://k8s.local:6443")
+        .with_bearer("my-token")
+        .with_namespace("default")
+    let client = Client.new(cfg)
+    let pods = Api.default_namespaced<kube.core.v1.Pod>(client)
+
+    provide { MockKubeServer(state) } {
+        // 1. get
+        let p = pods.get("web-0")?
+        assert p.metadata.name == .Some("web-0")
+        assert p.metadata.resource_version == .Some("10")
+
+        // 2. get_opt on 404 -> .None
+        let missing = pods.get_opt("missing")?
+        assert missing.is_none()
+
+        // 3. list with label selector
+        let list = pods.list(ListParams.default().labels("app=web"))?
+        assert list.metadata.resource_version == .Some("11")
+        assert list.items.len() == 1
+        assert list.items[0].metadata.name == .Some("web-0")
+
+        // 4. create
+        let created = pods.create(PostParams.default(), p.clone())?
+        assert created.metadata.name == .Some("web-0")
+
+        // 5. replace
+        let replaced = pods.replace("web-0", PostParams { dry_run: true }, p)?
+        assert replaced.metadata.name == .Some("web-0")
+    }
+
+    // Verify exact wire requests
+    state.with_mutex { st =>
+        assert st.recorded.len() == 5
+        assert st.recorded[0].method == http.Method.Get
+        assert st.recorded[0].url == "https://k8s.local:6443/api/v1/namespaces/default/pods/web-0"
+        assert st.recorded[0].auth == .Some("Bearer my-token")
+
+        assert st.recorded[2].url == "https://k8s.local:6443/api/v1/namespaces/default/pods?labelSelector=app%3Dweb"
+        assert st.recorded[3].method == http.Method.Post
+        assert st.recorded[3].content_type == .Some("application/json")
+        assert st.recorded[4].method == http.Method.Put
+        assert st.recorded[4].url == "https://k8s.local:6443/api/v1/namespaces/default/pods/web-0?dryRun=All"
+    }
+}
+
+test "Api<Deployment> patch (SSA & Merge), status subresource, and delete" {
+    let dep_json = "{\"apiVersion\":\"apps/v1\",\"kind\":\"Deployment\",\"metadata\":{\"name\":\"api\",\"namespace\":\"prod\"},\"spec\":{\"replicas\":3},\"status\":{\"readyReplicas\":3}}"
+    let status_ok_json = "{\"apiVersion\":\"v1\",\"kind\":\"Status\",\"status\":\"Success\",\"code\":200}"
+
+    let state = make_mock_state([
+        MockResponse { status: 200, chunks: [dep_json.clone()] },
+        MockResponse { status: 200, chunks: [dep_json.clone()] },
+        MockResponse { status: 200, chunks: [dep_json.clone()] },
+        MockResponse { status: 200, chunks: [status_ok_json] },
+        MockResponse { status: 200, chunks: [dep_json.clone()] },
+    ])
+    defer { std.sync.Shared.release_mutex(move state) }
+
+    let client = Client.new(Config.new("https://k8s.local").with_basic("admin", "secret"))
+    let deps = Api.namespaced<kube.apps.v1.Deployment>(client, "prod")
+
+    provide { MockKubeServer(state) } {
+        // 1. Server-Side Apply patch
+        let applied = deps.patch(
+            "api",
+            PatchParams.apply("kube-blood").force_apply(),
+            Patch.Apply { body: "{\"apiVersion\":\"apps/v1\",\"kind\":\"Deployment\"}" },
+        )?
+        assert applied.metadata.name == .Some("api")
+
+        // 2. get_status
+        let st_obj = deps.get_status("api")?
+        let .Some(st) = st_obj.status else {
+            assert false
+            return
+        }
+        assert st.ready_replicas == .Some(3)
+
+        // 3. patch_status
+        let _ = deps.patch_status(
+            "api",
+            PatchParams.default(),
+            Patch.Merge { body: "{\"status\":{\"readyReplicas\":3}}" },
+        )?
+
+        // 4. delete returning Status
+        let del_status = deps.delete("api", DeleteParams.foreground())?
+        match del_status {
+            DeleteResult.Status { status } => assert status.is_success(),
+            DeleteResult.Object { .. } => assert false,
+        }
+
+        // 5. delete returning Object (e.g. finalizers pending)
+        let del_obj = deps.delete("api", DeleteParams.default())?
+        match del_obj {
+            DeleteResult.Object { object } => assert object.metadata.name == .Some("api"),
+            DeleteResult.Status { .. } => assert false,
+        }
+    }
+
+    state.with_mutex { st =>
+        assert st.recorded.len() == 5
+        // Basic base64("admin:secret") == "YWRtaW46c2VjcmV0"
+        assert st.recorded[0].auth == .Some("Basic YWRtaW46c2VjcmV0")
+        assert st.recorded[0].method == http.Method.Patch
+        assert st.recorded[0].url == "https://k8s.local/apis/apps/v1/namespaces/prod/deployments/api?fieldManager=kube-blood&force=true"
+        assert st.recorded[0].content_type == .Some("application/apply-patch+yaml")
+
+        assert st.recorded[1].url == "https://k8s.local/apis/apps/v1/namespaces/prod/deployments/api/status"
+        assert st.recorded[2].method == http.Method.Patch
+        assert st.recorded[2].content_type == .Some("application/merge-patch+json")
+
+        assert st.recorded[3].method == http.Method.Delete
+        assert st.recorded[3].body.contains("\"propagationPolicy\":\"Foreground\"")
+    }
+}
+
+test "Api<DynamicObject> works with custom resources" {
+    let widget_json = "{\"apiVersion\":\"example.com/v1\",\"kind\":\"Widget\",\"metadata\":{\"name\":\"w1\",\"namespace\":\"default\"},\"spec\":{\"size\":42}}"
+    let state = make_mock_state([
+        MockResponse { status: 200, chunks: [widget_json] },
+    ])
+    defer { std.sync.Shared.release_mutex(move state) }
+
+    let ar = ApiResource.new("example.com", "v1", "Widget", "widgets", Scope.Namespaced)
+    let client = Client.new(Config.new("https://k8s.local"))
+    let widgets = Api.namespaced_with<DynamicObject>(client, "default", ar)
+
+    provide { MockKubeServer(state) } {
+        let w = widgets.get("w1")?
+        assert w.metadata.name == .Some("w1")
+        let .Some(spec) = w.field_value("spec")? else {
+            assert false
+            return
+        }
+        assert spec.get_view("size").is_some()
+    }
+
+    state.with_mutex { st =>
+        assert st.recorded[0].url == "https://k8s.local/apis/example.com/v1/namespaces/default/widgets/w1"
+    }
+}
+
+test "Api<Pod>.watch streams chunked NDJSON events across arbitrary split boundaries" {
+    let line1 = "{\"type\":\"ADDED\",\"object\":{\"apiVersion\":\"v1\",\"kind\":\"Pod\",\"metadata\":{\"name\":\"p1\",\"resourceVersion\":\"1\"}}}\n"
+    let line2 = "{\"type\":\"MODIFIED\",\"object\":{\"apiVersion\":\"v1\",\"kind\":\"Pod\",\"metadata\":{\"name\":\"p1\",\"resourceVersion\":\"2\"}}}\n"
+    let line3 = "{\"type\":\"BOOKMARK\",\"object\":{\"apiVersion\":\"v1\",\"kind\":\"Pod\",\"metadata\":{\"resourceVersion\":\"3\"}}}\n"
+    let line4 = "{\"type\":\"DELETED\",\"object\":{\"apiVersion\":\"v1\",\"kind\":\"Pod\",\"metadata\":{\"name\":\"p1\",\"resourceVersion\":\"4\"}}}\n"
+    let line5 = "{\"type\":\"ERROR\",\"object\":{\"kind\":\"Status\",\"status\":\"Failure\",\"reason\":\"Expired\",\"code\":410}}\n"
+
+    let full = "$line1$line2$line3$line4$line5"
+    // Split mid-JSON line to verify incremental line buffering!
+    let c1: view str = full[0..45]
+    let c2: view str = full[45..190]
+    let c3: view str = full[190..full.len()]
+
+    let state = make_mock_state([
+        MockResponse {
+            status: 200,
+            chunks: [c1.to_owned(), c2.to_owned(), c3.to_owned()],
+        },
+    ])
+    defer { std.sync.Shared.release_mutex(move state) }
+
+    let client = Client.new(Config.new("https://k8s.local"))
+    let pods = Api.namespaced<kube.core.v1.Pod>(client, "default")
+
+    provide { MockKubeServer(state) } {
+        let stream = pods.watch(WatchParams.default().labels("app=demo"))?
+        defer { let _ = try WatchStream.close(move stream) }
+
+        let .Some(e1) = stream.next()? else { assert false; return }
+        match e1 {
+            WatchEvent.Added { object } => assert object.metadata.name == .Some("p1"),
+            _ => assert false,
+        }
+
+        let .Some(e2) = stream.next()? else { assert false; return }
+        match e2 {
+            WatchEvent.Modified { object } => assert object.metadata.resource_version == .Some("2"),
+            _ => assert false,
+        }
+
+        let .Some(e3) = stream.next()? else { assert false; return }
+        match e3 {
+            WatchEvent.Bookmark { resource_version } => assert resource_version == "3",
+            _ => assert false,
+        }
+
+        let .Some(e4) = stream.next()? else { assert false; return }
+        match e4 {
+            WatchEvent.Deleted { object } => assert object.metadata.resource_version == .Some("4"),
+            _ => assert false,
+        }
+
+        let .Some(e5) = stream.next()? else { assert false; return }
+        match e5 {
+            WatchEvent.Error { status } => {
+                assert status.code == .Some(410)
+                assert status.reason == .Some("Expired")
+            }
+            _ => assert false,
+        }
+
+        // EOF
+        let end = stream.next()?
+        assert end.is_none()
+    }
+
+    state.with_mutex { st =>
+        assert st.recorded[0].url == "https://k8s.local/api/v1/namespaces/default/pods?watch=true&labelSelector=app%3Ddemo&allowWatchBookmarks=true"
+        assert !st.streams[0].alive
+    }
+}
+
+test "Error helpers classify Conflict and AlreadyExists Status responses" {
+    let conflict_json = "{\"kind\":\"Status\",\"status\":\"Failure\",\"reason\":\"AlreadyExists\",\"message\":\"already exists\",\"code\":409}"
+    let state = make_mock_state([
+        MockResponse { status: 409, chunks: [conflict_json] },
+    ])
+    defer { std.sync.Shared.release_mutex(move state) }
+
+    let client = Client.new(Config.new("https://k8s.local"))
+    let cms = Api.namespaced<kube.core.v1.ConfigMap>(client, "default")
+
+    provide { MockKubeServer(state) } {
+        let cm = kube.core.v1.ConfigMap { metadata: ObjectMeta.named("cfg") }
+        let res = try cms.create(PostParams.default(), cm)
+        match res {
+            .Ok(_) => assert false,
+            .Err(err) => {
+                assert err.is_conflict()
+                assert err.is_already_exists()
+                assert !err.is_not_found()
+                assert err.status_code() == .Some(409)
+            }
+        }
+    }
+}
