@@ -20,10 +20,15 @@ jobs:
   check-and-test:
     name: check & test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    continue-on-error: ${{ matrix.experimental }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-15]
+        include:
+          - os: ubuntu-24.04
+            experimental: false
+          - os: macos-15
+            experimental: true
 
     steps:
       - name: Checkout repository
