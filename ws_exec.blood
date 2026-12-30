@@ -210,6 +210,7 @@ priv fn dial_k8s_ws(
     std.sys.Random,
     std.sys.TlsRoots,
     http.HostLookup,
+    tls.Tls,
 } fails { Error } {
     let headers = build_ws_auth_headers(c)
     if c.config.tls.ca_pem is .Some(pem) {
@@ -263,6 +264,7 @@ pub fn Api.exec<K>(
     std.sys.Random,
     std.sys.TlsRoots,
     http.HostLookup,
+    tls.Tls,
 } fails { Error } {
     if api.client.is_read_only() {
         fail Error.ReadOnly { method: "EXEC", path: name.clone() }
@@ -281,7 +283,7 @@ pub fn ExecSession.send_stdin(
     mut s: ExecSession,
     data: [u8],
     deadline: u64,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { Error } {
     let frame = encode_channel_frame(CHANNEL_STDIN, data)
     let res = try s.conn.send_binary(frame.view_of(), deadline)
     match res {
@@ -294,7 +296,7 @@ pub fn ExecSession.send_stdin(
 pub fn ExecSession.close_stdin(
     mut s: ExecSession,
     deadline: u64,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { Error } {
     let frame = encode_close_stdin_frame()
     let res = try s.conn.send_binary(frame.view_of(), deadline)
     match res {
@@ -309,7 +311,7 @@ pub fn ExecSession.resize(
     width: u16,
     height: u16,
     deadline: u64,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { Error } {
     let frame = encode_resize_frame(width, height)
     let res = try s.conn.send_binary(frame.view_of(), deadline)
     match res {
@@ -327,6 +329,7 @@ pub fn ExecSession.next_frame(
     std.sys.Poll,
     std.sys.Clock,
     std.sys.Random,
+    tls.Tls,
 } fails { Error } {
     loop () {
         let ev_res = try s.conn.next_event(deadline)
@@ -349,7 +352,7 @@ pub fn ExecSession.next_frame(
 pub fn ExecSession.close(
     move s: ExecSession,
     timeout_ms: u64 = 2000,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } {
     let ExecSession { conn } = s
     conn.close(http.WsClose.normal(), timeout_ms)
 }
@@ -374,6 +377,7 @@ pub fn Api.portforward<K>(
     std.sys.Random,
     std.sys.TlsRoots,
     http.HostLookup,
+    tls.Tls,
 } fails { Error } {
     if api.client.is_read_only() {
         fail Error.ReadOnly {
@@ -399,7 +403,7 @@ pub fn PortForwardSession.send_data(
     port_index: u8,
     data: [u8],
     deadline: u64,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { Error } {
     if port_index > 127 {
         fail Error.InvalidRequest { detail: "port_index must be <= 127" }
     }
@@ -421,6 +425,7 @@ pub fn PortForwardSession.next_chunk(
     std.sys.Poll,
     std.sys.Clock,
     std.sys.Random,
+    tls.Tls,
 } fails { Error } {
     loop () {
         let ev_res = try s.conn.next_event(deadline)
@@ -443,7 +448,7 @@ pub fn PortForwardSession.next_chunk(
 pub fn PortForwardSession.close(
     move s: PortForwardSession,
     timeout_ms: u64 = 2000,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } {
     let PortForwardSession { conn } = s
     conn.close(http.WsClose.normal(), timeout_ms)
 }

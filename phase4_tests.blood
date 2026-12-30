@@ -121,7 +121,7 @@ priv fn serve_one_pod_http(listener: std.os.Fd) needs { std.sys.Net } {
 }
 
 test "Real loopback TCP/HTTP integration test with Api<Pod>.get over http.ClientFetch" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Disabled } {
         let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7F00_0001 }, port: 0 }
         let listener = std.sys.Net.listen(addr, std.sys.ListenOptions {})?
         defer { std.sys.Net.close_quiet(move listener) }
@@ -182,7 +182,7 @@ priv fn serve_one_exec_ws(listener: std.os.Fd) needs { std.sys.Net } {
 }
 
 test "Real loopback WebSocket exec session exchanges v5.channel.k8s.io frames" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Disabled } {
         let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7F00_0001 }, port: 0 }
         let listener = std.sys.Net.listen(addr, std.sys.ListenOptions {})?
         defer { std.sys.Net.close_quiet(move listener) }

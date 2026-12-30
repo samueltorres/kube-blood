@@ -109,11 +109,7 @@ priv layer RuntimeMockServer(
                 let data = std.bytes.of_str(s.chunks[s.cursor])
                 let next_cur = s.cursor + 1
                 let done = next_cur >= s.chunks.len()
-                st.streams[slot_idx] = RuntimeStream {
-                    chunks: s.chunks,
-                    cursor: next_cur,
-                    alive: s.alive,
-                }
+                st.streams[slot_idx].cursor = next_cur
                 http.ClientBodyChunk { data, done }
             }
         }
@@ -127,12 +123,7 @@ priv layer RuntimeMockServer(
         let slot_idx = slot.to_u64()
         state.with_mutex { mut st =>
             if slot_idx < st.streams.len() {
-                let s = st.streams[slot_idx]
-                st.streams[slot_idx] = RuntimeStream {
-                    chunks: s.chunks,
-                    cursor: s.cursor,
-                    alive: false,
-                }
+                st.streams[slot_idx].alive = false
             }
         }
     }

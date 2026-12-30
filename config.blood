@@ -37,7 +37,7 @@ pub struct Config {
     pub default_namespace: str = "default",
     pub auth: AuthInfo = AuthInfo.None,
     pub tls: TlsConfig = TlsConfig {},
-    pub user_agent: str = "kube-blood/0.1.3",
+    pub user_agent: str = "kube-blood/0.1.4",
     pub timeout_ms: u64 = 30000,
     pub connect_timeout_ms: u64 = 10000,
     pub watch_idle_timeout_ms: u64 = 0,

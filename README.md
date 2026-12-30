@@ -14,7 +14,7 @@
   </a>
 </p>
 
-> **Status:** `v0.1.3` targeting Blood `v0.0.19`. Because Blood is pre-alpha, APIs and underlying `http`/`tls` dependencies are not yet recommended for production security-critical workloads.
+> **Status:** `v0.1.4` targeting Blood `v0.0.28`. Because Blood is pre-alpha, APIs and underlying `http`/`tls` dependencies are not yet recommended for production security-critical workloads.
 
 ---
 
@@ -34,10 +34,10 @@
 Add `kube-blood` to your Blood package (Blood pins it in `package.lock` by git tag, commit, and BLAKE3 hash):
 
 ```sh
-blood pkg add github:samueltorres/kube-blood@v0.1.3
+blood pkg add github:samueltorres/kube-blood@v0.1.4
 ```
 
-Required Blood version: **`v0.0.19`** (see [package.lock](package.lock)).
+Required Blood version: **`v0.0.28`** (see [package.lock](package.lock)).
 
 ---
 
